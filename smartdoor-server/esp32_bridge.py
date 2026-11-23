@@ -7,7 +7,7 @@ import numpy as np
 class ESP32Bridge:
     def __init__(self, url):
         self.url=url; self.source="webcam"; self.latest=None; self.latest_source=None; self.latest_at=None; self.lock=threading.Lock()
-        self.esp_socket=None; self.clients=set(); self.telemetry={"door":"unknown","rssi":None,"online":False}
+        self.esp_socket=None; self.controller_socket=None; self.clients=set(); self.telemetry={"door":"unknown","rssi":None,"online":False}
         self.running=True; self.thread=threading.Thread(target=self._capture_loop,daemon=True); self.thread.start()
     def set_source(self, source, url=None):
         if source not in ("webcam","esp32"): raise ValueError("Nguồn camera không hợp lệ")
@@ -60,7 +60,11 @@ class ESP32Bridge:
             try: await ws.send_json(payload)
             except Exception: self.clients.discard(ws)
     async def send_command(self,payload):
-        if self.esp_socket:
-            try: await self.esp_socket.send_text(json.dumps(payload)); return True
-            except Exception: self.esp_socket=None
-        return False
+        sent=False
+        for name in ("esp_socket","controller_socket"):
+            ws=getattr(self,name)
+            if ws:
+                try: await ws.send_text(json.dumps(payload)); sent=True
+                except Exception: setattr(self,name,None)
+        self.telemetry["online"]=bool(self.esp_socket or self.controller_socket)
+        return sent

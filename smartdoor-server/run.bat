@@ -18,7 +18,8 @@ echo ===== SmartDoor AIoT =====
 echo Dia chi LAN cua may tinh (dien mot dia chi nay vao SERVER_IP trong firmware):
 powershell -NoProfile -Command "Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object {$_.IPAddress -notlike '127.*' -and $_.IPAddress -notlike '169.254.*' -and $_.InterfaceAlias -notmatch 'Loopback|vEthernet|WSL|Bluetooth'} | Select-Object -ExpandProperty IPAddress -Unique | ForEach-Object {Write-Output ('  ' + $_)}"
 echo Dashboard: http://127.0.0.1:8000/
-echo WebSocket ESP32: ws://^<IPv4-LAN^>:8000/ws/esp32
+echo WebSocket ESP32-CAM: ws://^<IPv4-LAN^>:8000/ws/esp32
+echo WebSocket ESP32-S3:  ws://^<IPv4-LAN^>:8000/ws/esp32-control
 echo =========================
 echo.
 

@@ -212,7 +212,23 @@ async def ws_esp32(ws:WebSocket):
     except WebSocketDisconnect: pass
     finally:
         if bridge.esp_socket is ws: bridge.esp_socket=None
-        bridge.telemetry["online"]=False; await publish({"type":"esp32","online":False})
+        bridge.telemetry["online"]=bool(bridge.esp_socket or bridge.controller_socket); await publish({"type":"esp32","online":bridge.telemetry["online"]})
+@app.websocket("/ws/esp32-control")
+async def ws_esp32_control(ws:WebSocket):
+    await ws.accept(); bridge.controller_socket=ws; bridge.telemetry["online"]=True; await publish({"type":"esp32","online":True})
+    try:
+        while True:
+            message=await ws.receive()
+            if message.get("bytes") is not None: continue
+            try: data=json.loads(message.get("text") or "{}")
+            except json.JSONDecodeError: continue
+            if data.get("event") in ("HEARTBEAT","TELEMETRY"):
+                bridge.telemetry.update({"door":data.get("door",bridge.telemetry["door"]),"rssi":data.get("rssi",bridge.telemetry["rssi"]),"online":True})
+                await publish({"type":"telemetry","telemetry":bridge.telemetry})
+    except WebSocketDisconnect: pass
+    finally:
+        if bridge.controller_socket is ws: bridge.controller_socket=None
+        bridge.telemetry["online"]=bool(bridge.esp_socket or bridge.controller_socket); await publish({"type":"esp32","online":bridge.telemetry["online"]})
 @app.websocket("/ws/esp32-cam")
 async def ws_cam(ws:WebSocket):
     await ws.accept()

@@ -8,13 +8,10 @@
 #include <WebSocketsClient.h>
 #include <ArduinoJson.h>
 #include "esp_camera.h"
+#include "../../wifi_config.h"
 
-// ---------- User configuration ----------
-static const char *WIFI_SSID = "YOUR_WIFI_SSID";
-static const char *WIFI_PASSWORD = "YOUR_WIFI_PASSWORD";
-// Use the computer's LAN IPv4 address shown by start_server.bat (never 0.0.0.0).
-static const char *SERVER_IP = "192.168.1.10";
-static const uint16_t SERVER_PORT = 8000;
+// Wi-Fi credentials and server LAN address are read from the local,
+// git-ignored wifi_config.h at the project root.
 
 // ---------- SmartDoor pins ----------
 static constexpr int RELAY_PIN = 13;       // Relay module IN; use a 12 V-rated driver/module.

@@ -8,3 +8,4 @@ __pycache__/
 latest_esp32.jpg
 smartdoor-server/camera_settings.json
 smartdoor-server/static/captures/
+wifi_config.h
