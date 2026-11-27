@@ -1,70 +1,69 @@
-"""Camera sources and ESP32 websocket bridge."""
-import asyncio, json, threading, time, urllib.request
-from urllib.parse import urlsplit
+"""Camera preview and WebSocket state for the SmartDoor boards."""
+import threading
+import time
+
 import cv2
-import numpy as np
+
 
 class ESP32Bridge:
     def __init__(self, url):
-        self.url=url; self.source="webcam"; self.latest=None; self.latest_source=None; self.latest_at=None; self.lock=threading.Lock()
-        self.esp_socket=None; self.controller_socket=None; self.clients=set(); self.telemetry={"door":"unknown","rssi":None,"online":False}
-        self.running=True; self.thread=threading.Thread(target=self._capture_loop,daemon=True); self.thread.start()
+        self.source = "esp32"
+        self.url = url
+        self.lock = threading.Lock()
+        self.samples = {"esp32": None, "webcam": None}
+        self.esp_socket = None
+        self.controller_socket = None
+        self.telemetry = {"door": "unknown", "latch": "unknown", "rssi": None,
+                          "online": False, "camera_online": False}
+        self.running = True
+        threading.Thread(target=self._capture_webcam, daemon=True).start()
+
     def set_source(self, source, url=None):
-        if source not in ("webcam","esp32"): raise ValueError("Nguồn camera không hợp lệ")
-        self.source=source
-        if url: self.url=url
+        if source not in self.samples:
+            raise ValueError("Nguồn camera không hợp lệ")
+        self.source = source
+
+    def put_frame(self, source, frame, received_at=None):
         with self.lock:
-            self.latest=None; self.latest_source=None; self.latest_at=None
-    def _capture_loop(self):
-        cap=None; active=None
-        while self.running:
-            source=self.source
-            if source=="esp32" and self.url.rstrip("/").endswith(":81/stream"):
-                # Some ESP32 camera webservers expose port 81 to browsers only.
-                # Their /capture endpoint still returns a fresh JPEG per request.
-                try:
-                    parts=urlsplit(self.url)
-                    capture_url=f"{parts.scheme}://{parts.hostname}/capture?_cb={int(time.time()*1000)}"
-                    with urllib.request.urlopen(capture_url,timeout=3) as response:
-                        data=response.read()
-                    frame=cv2.imdecode(np.frombuffer(data,np.uint8),cv2.IMREAD_COLOR)
-                    if frame is not None:
-                        with self.lock: self.latest=frame; self.latest_source="esp32"; self.latest_at=time.monotonic()
-                    time.sleep(.12)
-                except Exception:
-                    time.sleep(.5)
-                continue
-            if source!=active:
-                if cap: cap.release()
-                cap=cv2.VideoCapture(0 if source=="webcam" else self.url); active=source
-            if cap and cap.isOpened():
-                ok,frame=cap.read()
-                if ok:
-                    with self.lock: self.latest=frame; self.latest_source=source; self.latest_at=time.monotonic()
-                else:
-                    cap.release(); cap=None; active=None; time.sleep(1.5)
-            else:
-                if cap: cap.release()
-                cap=None; active=None; time.sleep(2.0)
-        if cap: cap.release()
+            self.samples[source] = (frame, time.monotonic() if received_at is None else received_at)
+
+    def clear_frame(self, source):
+        with self.lock:
+            self.samples[source] = None
+
+    def sample(self, source):
+        with self.lock:
+            value = self.samples[source]
+        return value if value and time.monotonic() - value[1] <= 1.5 else None
+
     def frame(self):
-        with self.lock:
-            if self.latest is None or self.latest_at is None or time.monotonic()-self.latest_at>3: return None
-            return self.latest.copy()
+        sample = self.sample(self.source)
+        return sample[0].copy() if sample else None
+
     def frame_source(self):
-        with self.lock: return self.latest_source if self.latest_at is not None and time.monotonic()-self.latest_at<=3 else None
-    async def add_client(self,ws): self.clients.add(ws)
-    async def remove_client(self,ws): self.clients.discard(ws)
-    async def broadcast(self,payload):
-        for ws in list(self.clients):
-            try: await ws.send_json(payload)
-            except Exception: self.clients.discard(ws)
-    async def send_command(self,payload):
-        sent=False
-        for name in ("esp_socket","controller_socket"):
-            ws=getattr(self,name)
-            if ws:
-                try: await ws.send_text(json.dumps(payload)); sent=True
-                except Exception: setattr(self,name,None)
-        self.telemetry["online"]=bool(self.esp_socket or self.controller_socket)
-        return sent
+        return self.source if self.sample(self.source) else None
+
+    def _capture_webcam(self):
+        cap = None
+        try:
+            while self.running:
+                if self.source != "webcam":
+                    if cap is not None:
+                        cap.release()
+                        cap = None
+                        self.clear_frame("webcam")
+                    time.sleep(0.15)
+                    continue
+                if cap is None:
+                    cap = cv2.VideoCapture(0)
+                ok, frame = cap.read()
+                if ok:
+                    self.put_frame("webcam", frame)
+                    time.sleep(0.025)
+                else:
+                    cap.release()
+                    cap = None
+                    time.sleep(1)
+        finally:
+            if cap is not None:
+                cap.release()

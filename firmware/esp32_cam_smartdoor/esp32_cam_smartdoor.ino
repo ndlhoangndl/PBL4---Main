@@ -1,29 +1,12 @@
-/*
-  SmartDoor camera + relay firmware for AI-Thinker ESP32-CAM.
-  Install libraries: WebSockets (Markus Sattler) and ArduinoJson 7.
-  Set WIFI_SSID, WIFI_PASSWORD and SERVER_IP before flashing.
-*/
 #include <Arduino.h>
 #include <WiFi.h>
 #include <WebSocketsClient.h>
-#include <ArduinoJson.h>
 #include "esp_camera.h"
-#include "../../wifi_config.h"
+#include "esp_err.h"
+#include "wifi_config.h"
 
-// Wi-Fi credentials and server LAN address are read from the local,
-// git-ignored wifi_config.h at the project root.
-
-// ---------- SmartDoor pins ----------
-static constexpr int RELAY_PIN = 13;       // Relay module IN; use a 12 V-rated driver/module.
-static constexpr int RELAY_ON = HIGH;      // Change to LOW for active-low relay modules.
-static constexpr int RELAY_OFF = (RELAY_ON == HIGH) ? LOW : HIGH;
-static constexpr int SERIAL1_TX_PIN = 15;  // ESP32-CAM GPIO15 TX -> Uno RX (optional).
-static constexpr int STATUS_LED_PIN = 4;   // AI-Thinker flash LED; flashes on spoof alert.
-static constexpr int STATUS_LED_ON = HIGH;
-static constexpr uint32_t UNLOCK_MS = 5000;
-static constexpr uint32_t FRAME_INTERVAL_MS = 80;  // about 12.5 FPS.
-static constexpr uint32_t HEARTBEAT_MS = 3000;
-static constexpr uint32_t WIFI_RETRY_MS = 3000;
+constexpr char DEVICE_HEADERS[] = "X-SmartDoor-Key: " SMARTDOOR_DEVICE_KEY;
+constexpr uint32_t WIFI_RETRY_MS = 15000;
 
 // AI-Thinker ESP32-CAM camera pin map.
 static camera_config_t cameraConfig = {};
@@ -51,155 +34,90 @@ void configureCamera() {
   cameraConfig.pixel_format = PIXFORMAT_JPEG;
   cameraConfig.frame_size = FRAMESIZE_QVGA;
   cameraConfig.jpeg_quality = 12;
-  cameraConfig.fb_count = 2;
+  cameraConfig.fb_count = psramFound() ? 2 : 1;
   cameraConfig.grab_mode = CAMERA_GRAB_LATEST;
-  cameraConfig.fb_location = CAMERA_FB_IN_PSRAM;
+  cameraConfig.fb_location = psramFound() ? CAMERA_FB_IN_PSRAM : CAMERA_FB_IN_DRAM;
 }
 
-WebSocketsClient webSocket;
+WebSocketsClient cameraSocket;
 bool cameraReady = false;
 bool socketStarted = false;
-bool relayActive = false;
-uint32_t relayOffAt = 0;
-uint32_t lastFrameAt = 0;
-uint32_t lastHeartbeatAt = 0;
-uint32_t lastWifiAttemptAt = 0;
-uint32_t ledOffAt = 0;
-bool ledActive = false;
-bool socketConnected = false;
+bool firstFrameSent = false;
+uint32_t lastFrame = 0;
+uint32_t lastWifi = 0;
 
-static bool timeReached(uint32_t now, uint32_t deadline) {
-  return static_cast<int32_t>(now - deadline) >= 0;
-}
-
-void startSocket() {
-  if (socketStarted || WiFi.status() != WL_CONNECTED) return;
-  webSocket.begin(SERVER_IP, SERVER_PORT, "/ws/esp32");
-  webSocket.setReconnectInterval(3000);
-  webSocket.enableHeartbeat(15000, 3000, 2);
-  socketStarted = true;
-}
-
-void activateRelay() {
-  digitalWrite(RELAY_PIN, RELAY_ON);
-  relayActive = true;
-  relayOffAt = millis() + UNLOCK_MS;
-  Serial1.print("OPEN\n");
-  Serial.println("Door unlock: relay on for 5 seconds");
-}
-
-void lockDoor() {
-  digitalWrite(RELAY_PIN, RELAY_OFF);
-  relayActive = false;
-  Serial.println("Door relay off");
-}
-
-void triggerSpoofAlert() {
-  Serial1.print("ALARM\n");
-  digitalWrite(STATUS_LED_PIN, STATUS_LED_ON);
-  ledActive = true;
-  ledOffAt = millis() + 350;
-  Serial.println("Spoof alert received");
-}
-
-void onWebSocketEvent(WStype_t type, uint8_t *payload, size_t length) {
+void onSocketEvent(WStype_t type, uint8_t *, size_t) {
   if (type == WStype_CONNECTED) {
-    socketConnected = true;
-    Serial.println("SmartDoor server connected");
-    lastHeartbeatAt = 0;
-    return;
+    firstFrameSent = false;
+    Serial.println("[SmartDoor] Camera connected");
   }
-  if (type == WStype_DISCONNECTED) {
-    socketConnected = false;
-    Serial.println("SmartDoor server disconnected; reconnecting automatically");
-    return;
-  }
-  if (type != WStype_TEXT) return;
-
-  JsonDocument doc;
-  DeserializationError error = deserializeJson(doc, payload, length);
-  if (error) {
-    Serial.printf("Invalid command JSON: %s\n", error.c_str());
-    return;
-  }
-  const char *eventName = doc["event"] | "";
-  if (strcmp(eventName, "DOOR_COMMAND") == 0) {
-    const char *action = doc["action"] | "";
-    if (strcmp(action, "UNLOCK") == 0) activateRelay();
-    else if (strcmp(action, "LOCK") == 0) lockDoor();
-  } else if (strcmp(eventName, "ALERT") == 0) {
-    const char *alertType = doc["type"] | "";
-    if (strcmp(alertType, "SPOOF_DETECTED") == 0) triggerSpoofAlert();
-  }
-}
-
-void sendHeartbeat(uint32_t now) {
-  if (!socketConnected || now - lastHeartbeatAt < HEARTBEAT_MS) return;
-  JsonDocument doc;
-  doc["event"] = "HEARTBEAT";
-  doc["door"] = relayActive ? "unlocking" : "locked";
-  doc["rssi"] = WiFi.RSSI();
-  String json;
-  serializeJson(doc, json);
-  webSocket.sendTXT(json);
-  lastHeartbeatAt = now;
-}
-
-void sendCameraFrame(uint32_t now) {
-  if (!cameraReady || !socketConnected || now - lastFrameAt < FRAME_INTERVAL_MS) return;
-  camera_fb_t *fb = esp_camera_fb_get();
-  if (!fb) return;
-  if (fb->format == PIXFORMAT_JPEG && fb->len > 0) {
-    webSocket.sendBIN(fb->buf, fb->len);
-    lastFrameAt = now;
-  }
-  esp_camera_fb_return(fb);
+  if (type == WStype_DISCONNECTED) Serial.println("[SmartDoor] Camera disconnected");
 }
 
 void setup() {
   Serial.begin(115200);
-  Serial1.begin(115200, SERIAL_8N1, -1, SERIAL1_TX_PIN);
-  pinMode(RELAY_PIN, OUTPUT);
-  digitalWrite(RELAY_PIN, RELAY_OFF);
-  pinMode(STATUS_LED_PIN, OUTPUT);
-  digitalWrite(STATUS_LED_PIN, !STATUS_LED_ON);
-
+  Serial.println("[SmartDoor] AI Thinker ESP32-CAM");
   configureCamera();
-  cameraReady = (esp_camera_init(&cameraConfig) == ESP_OK);
-  if (!cameraReady) Serial.println("Camera init failed; check AI-Thinker board selection and camera pins");
-  else Serial.println("Camera ready: QVGA 320x240 JPEG");
-
+  const esp_err_t cameraStatus = esp_camera_init(&cameraConfig);
+  cameraReady = cameraStatus == ESP_OK;
+  if (!cameraReady) {
+    Serial.printf("[SmartDoor] Camera init failed: %s (0x%x)\n", esp_err_to_name(cameraStatus),
+                  static_cast<unsigned>(cameraStatus));
+    return;
+  }
+  cameraSocket.onEvent(onSocketEvent);
+  cameraSocket.setReconnectInterval(3000);
   WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(true);
+  WiFi.onEvent([](arduino_event_id_t, arduino_event_info_t info) {
+    Serial.printf("[WiFi] Disconnected, reason=%u\n", static_cast<unsigned>(info.wifi_sta_disconnected.reason));
+  }, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
+  Serial.printf("[WiFi] Connecting to %s\n", WIFI_SSID);
   WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
-  lastWifiAttemptAt = millis();
-  Serial.printf("Connecting Wi-Fi; SmartDoor server is %s:%u\n", SERVER_IP, SERVER_PORT);
+  lastWifi = millis();
 }
 
 void loop() {
-  const uint32_t now = millis();
+  uint32_t now = millis();
+  if (!cameraReady) {
+    delay(100);
+    return;
+  }
   if (WiFi.status() != WL_CONNECTED) {
-    socketConnected = false;
     if (socketStarted) {
-      webSocket.disconnect();
+      cameraSocket.disconnect();
       socketStarted = false;
     }
-    if (now - lastWifiAttemptAt >= WIFI_RETRY_MS) {
-      lastWifiAttemptAt = now;
-      WiFi.disconnect();
-      WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
-      Serial.println("Retrying Wi-Fi connection");
+    if (now - lastWifi >= WIFI_RETRY_MS) {
+      lastWifi = now;
+      WiFi.reconnect();
     }
-  } else {
-    startSocket();
+    delay(5);
+    return;
   }
-
-  if (socketStarted) webSocket.loop();
-  if (relayActive && timeReached(now, relayOffAt)) lockDoor();
-  if (ledActive && timeReached(now, ledOffAt)) {
-    digitalWrite(STATUS_LED_PIN, !STATUS_LED_ON);
-    ledActive = false;
+  if (!socketStarted) {
+    cameraSocket.begin(SERVER_IP, SERVER_PORT, "/ws/esp32");
+    cameraSocket.setExtraHeaders(DEVICE_HEADERS);
+    cameraSocket.enableHeartbeat(15000, 3000, 2);
+    socketStarted = true;
+    Serial.print("[WiFi] Camera IP: ");
+    Serial.println(WiFi.localIP());
+    Serial.printf("[SmartDoor] Connecting to ws://%s:%u/ws/esp32\n", SERVER_IP, SERVER_PORT);
   }
-  sendHeartbeat(now);
-  sendCameraFrame(now);
+  cameraSocket.loop();
+  if (cameraSocket.isConnected() && now - lastFrame >= 100) {
+    lastFrame = now;
+    camera_fb_t *fb = esp_camera_fb_get();
+    if (fb) {
+      if (fb->format == PIXFORMAT_JPEG && fb->len) {
+        const bool sent = cameraSocket.sendBIN(fb->buf, fb->len);
+        if (sent && !firstFrameSent) {
+          Serial.printf("[SmartDoor] First JPEG sent (%u bytes)\n", static_cast<unsigned>(fb->len));
+          firstFrameSent = true;
+        }
+      }
+      esp_camera_fb_return(fb);
+    }
+  }
   yield();
 }

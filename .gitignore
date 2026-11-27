@@ -1,5 +1,7 @@
 .venv/
 .build/
+/sketch_nov9a/build/
+/firmware/esp32_cam_smartdoor/build/
 __pycache__/
 **/__pycache__/
 *.py[cod]
@@ -9,3 +11,4 @@ latest_esp32.jpg
 smartdoor-server/camera_settings.json
 smartdoor-server/static/captures/
 wifi_config.h
+.device-key

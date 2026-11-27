@@ -1,29 +1,42 @@
 # SmartDoor AIoT
 
-## Cài đặt và chạy
+Server chạy nhận diện khuôn mặt ở chế độ FACE_ONLY. Board ESP32-S3 WROOM CAM dùng chung Wi-Fi cho hai kênh WebSocket. Camera tích hợp gửi JPEG qua `/ws/esp32`, còn bộ điều khiển cửa giao tiếp qua `/ws/esp32-control`.
 
-1. Cài Python 3.12 (64-bit), giải nén/mở thư mục dự án rồi chạy `start_server.bat` hoặc `smartdoor-server\run.bat`.
-2. Script tự tạo/kích hoạt `smartdoor-server\.venv`, cài `requirements.txt`, in các IPv4 LAN và chạy backend ổn định tại cổng 8000 (không dùng `--reload`).
-3. Mở `http://127.0.0.1:8000/`. Model ONNX và database nằm trong `smartdoor-server\models\Model 1` tới `Model 4`. Model 3 có thể được nạp lại bằng nút **Nạp lại Model** sau khi chép file vào thư mục tương ứng.
+## Chạy dự án sau khi tải mã nguồn
 
-## Nạp firmware ESP32-CAM
+1. Trên GitHub, chọn đúng nhánh của nhóm trước khi tải. Mã nguồn và các model ONNX đã có trong repo.
+2. Cài Python và Arduino IDE. Cài gói board **esp32 by Espressif Systems** và các thư viện Arduino ở phần nạp firmware bên dưới.
+3. Nếu dùng ESP đã nạp của nhóm, đặt bản sao khóa thiết bị hiện tại vào `smartdoor-server/.device-key` qua kênh riêng. ESP vẫn cần vào được mạng Wi-Fi đã lưu trên board.
+4. Nếu nạp ESP với cấu hình mới, tạo khóa trong PowerShell tại thư mục dự án:
 
-1. Mở `firmware\esp32_cam_smartdoor\esp32_cam_smartdoor.ino` trong Arduino IDE 2.
-2. Chọn board **AI Thinker ESP32-CAM**, dùng ESP32 Arduino core 3.x, rồi cài thư viện **WebSockets** của Markus Sattler và **ArduinoJson 7**.
-3. Điền `WIFI_SSID`, `WIFI_PASSWORD` và `SERVER_IP` (IPv4 LAN được in bởi launcher) ở đầu sketch. Máy tính và ESP32 cần ở cùng mạng LAN.
-4. Chọn cổng COM của bộ nạp USB-to-Serial, giữ IO0 nối GND khi nạp; sau khi nạp, tháo IO0 khỏi GND và reset board.
-5. Backend nhận JPEG QVGA dạng binary qua `ws://SERVER_IP:8000/ws/esp32`; giao diện hiển thị frame và telemetry. ESP32 tự kết nối lại Wi-Fi/WebSocket.
+   ```powershell
+   python -c "from pathlib import Path; import secrets; p = Path('smartdoor-server/.device-key'); p.write_text(secrets.token_hex(32), encoding='ascii') if not p.exists() else None"
+   Get-Content .\smartdoor-server\.device-key
+   ```
 
-## Relay và khóa điện 12 V
+   Sao chép `wifi_config.example.h` thành `sketch_nov9a/wifi_config.h`. Điền Wi-Fi đang dùng và chép cùng khóa vào `SMARTDOOR_DEVICE_KEY`. Giữ hai file cấu hình thật trên máy.
+5. Chạy `smartdoor-server/run.bat` để cài thư viện Python và mở dashboard. Máy mới tự nạp thành viên và mẫu nhận diện từ `smartdoor-server/face-members.seed.sqlite` ở lần chạy đầu. File này chỉ chứa hồ sơ thành viên và mẫu nhận diện. Dữ liệu đang dùng trên máy đã thiết lập sẽ được giữ nguyên.
 
-- ESP32-CAM GPIO13 → IN relay; GND ESP32 → GND logic relay. Cấp nguồn relay theo đúng điện áp ghi trên module.
-- Nguồn 12 V (+) → COM relay; NO relay → cực (+) solenoid; cực (−) solenoid → nguồn 12 V (−). Mắc diode dập xung ngược song song cuộn solenoid nếu bộ khóa chưa tích hợp bảo vệ (vạch diode về cực dương).
-- Không cấp solenoid từ chân 5 V/3.3 V của ESP32. Dùng relay/driver đúng dòng tải; kiểm tra module active-high/active-low và chỉnh `RELAY_ON` nếu cần.
-- GPIO15 TX (`Serial1`) → RX Arduino Uno (tùy chọn), nối GND chung. Firmware gửi `OPEN\n` và `ALARM\n`; không nối TX 5 V của Uno trực tiếp về ESP32.
-- LED flash tích hợp GPIO4 nháy khi có cảnh báo giả mạo. GPIO13/15 dùng chung các chân SD; không dùng khe microSD khi dùng relay/Serial1.
+## Nạp firmware cho board tích hợp camera
 
-## Vận hành
+1. Tắt nguồn trước khi chuyển dây theo bảng GPIO bên dưới. Firmware dùng sơ đồ camera S3-EYE, xác định từ bố cục của board ESP32-S3 WROOM CAM.
+2. Mở `sketch_nov9a/sketch_nov9a.ino` bằng Arduino IDE. Chọn **ESP32S3 Dev Module**, **Flash Size 16MB**, **OPI PSRAM**, **Huge APP (3MB)** và **Upload Speed 115200**. Dùng cổng USB–UART của board, được Windows nhận là CH343.
+   Trên máy đã có Arduino CLI tại `.build/arduino-cli/arduino-cli.exe`, có thể dùng `nap_smartdoor.bat` để biên dịch và chọn cổng COM.
+3. Sketch cần các thư viện **WebSockets**, **ArduinoJson 7** và **ESP8266Audio**. Đặt `wifi_config.h` cạnh file .ino. Dùng thông tin Wi-Fi 2,4 GHz và khóa thiết bị trùng với `smartdoor-server/.device-key` hoặc biến môi trường `SMARTDOOR_DEVICE_KEY`. ESP tự tìm server bằng mDNS, còn `SERVER_IP` và `SERVER_PORT` là địa chỉ dự phòng.
+4. Chạy `smartdoor-server/run.bat` và mở http://127.0.0.1:8000/. Trên Windows, cho phép TCP 8000 từ `LocalSubnet` và UDP 5353 từ `LocalSubnet` vào Python chạy server. Quy tắc TCP không cần gắn với một IP cụ thể. Đặt ESP32-S3 và laptop trên cùng mạng nội bộ. Serial Monitor 115200 sẽ hiện `[Discovery] SmartDoor mDNS` khi tìm được server và `[Camera] First JPEG sent` khi đã gửi ảnh.
+5. Đăng ký khuôn mặt trên dashboard. Khi tới trong phạm vi 50 cm, camera phải thấy một khuôn mặt hợp lệ trong ba khung hình mới liên tiếp để server cấp quyền.
 
-Chọn **ESP32-CAM** trong nguồn camera, nhập URL của board nếu địa chỉ DHCP đổi, rồi chọn chế độ FACE_ONLY hoặc FACE_AND_VOICE_2FA. Tab **Đăng ký mới** cho phép chụp mẫu bổ sung từ camera đang chọn; mỗi lần chụp nối thêm embedding vào ID đó. Nút khóa khẩn cấp gửi lệnh LOCK xuống ESP32.
+## Đấu dây ngoài cho ESP32-S3 WROOM CAM
 
-Lưu ý: relay điều khiển tải vật lý 12 V. Thử hệ thống trước với tải an toàn, không chạm dây nguồn khi đang cấp điện.
+| Tín hiệu | GPIO mới |
+| --- | --- |
+| Servo Signal | 1 |
+| HC-SR04 TRIG | 39 |
+| HC-SR04 ECHO qua cầu phân áp | 14 |
+| Nút trong / MC-38 | 19 / 20 |
+| LED / buzzer | 21 / 38 |
+| MAX98357A BCLK / LRC / DIN | 41 / 42 / 47 |
+
+Tháo dây tín hiệu của INMP441 khỏi GPIO14, 15 và 16 trước khi cấp nguồn. GPIO15/16 thuộc camera, GPIO14 dùng cho ECHO. GPIO38/39 nối tới khe microSD, vì vậy để trống khe thẻ khi dùng firmware này. GPIO19/20 dùng cho nút/MC-38, nên cắm cổng USB–UART CH343 khi nạp và xem log. Giữ cầu phân áp ECHO và GND chung.
+
+ESP32-S3 khóa lại sau 10 giây kể từ khi MC-38 báo cửa đã đóng. Nếu người dùng chưa đẩy cửa ra, board khóa lại theo thời gian chờ trên dashboard, mặc định 5 giây. Nút bên trong được xử lý tại board. Hai mẫu MP3 phát theo kết quả xác thực.

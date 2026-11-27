@@ -24,3 +24,9 @@ NMS_THRESHOLD = 0.45
 UNLOCK_DURATION = 5
 UNLOCK_COOLDOWN = 6
 VOICE_TIMEOUT = 8
+
+DEVICE_KEY_PATH = BASE_DIR / ".device-key"
+try:
+    DEVICE_KEY = os.getenv("SMARTDOOR_DEVICE_KEY") or DEVICE_KEY_PATH.read_text(encoding="ascii").strip()
+except FileNotFoundError:
+    DEVICE_KEY = ""

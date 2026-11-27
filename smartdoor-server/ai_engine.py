@@ -43,7 +43,6 @@ class AIEngine:
                 "voice": self._session("Model 4", config.MODEL4_PATH),
             }
             self.antispoof_enabled = self.sessions["antispoof"] is not None
-            self.face_db = self._load_db(config.FACE_DB_PATH)
             self.voice_db = self._load_db(config.VOICE_DB_PATH, create=True)
             return self.status.copy()
 
@@ -130,10 +129,17 @@ class AIEngine:
             except Exception: continue
         return best,best_score
 
-    def inspect_face(self, frame, box):
+    @staticmethod
+    def crop_face(frame, box):
         h,w=frame.shape[:2]; x1,y1,x2,y2=[int(v) for v in box]
         mx,my=max(1,(x2-x1)//10),max(1,(y2-y1)//10)
-        crop=frame[max(0,y1-my):min(h,y2+my),max(0,x1-mx):min(w,x2+mx)]
+        return frame[max(0,y1-my):min(h,y2+my),max(0,x1-mx):min(w,x2+mx)]
+
+    def face_embedding(self, crop):
+        return self._embedding("recognition",crop,(112,112),[.5,.5,.5],[.5,.5,.5])
+
+    def inspect_face(self, frame, box):
+        crop = self.crop_face(frame, box)
         if crop.size==0: return {"user":None,"face_score":0,"spoof_score":None,"real":True}
         spoof=None; real=True
         if self.antispoof_enabled:
@@ -142,7 +148,7 @@ class AIEngine:
                 z=sess.run(None,{sess.get_inputs()[0].name:self._blob(crop,(224,224),[.485,.456,.406],[.229,.224,.225])})[0].reshape(-1)
                 spoof=float(z[1]); real=spoof>=config.ANTISPOOF_THRESHOLD
             except Exception: real=False
-        emb=self._embedding("recognition",crop,(112,112),[.5,.5,.5],[.5,.5,.5])
+        emb=self.face_embedding(crop)
         user,score=self._match(emb,self.face_db)
         return {"user":user if score>=config.FACE_THRESHOLD else None,"face_score":score,"spoof_score":spoof,"real":real}
 
@@ -178,27 +184,6 @@ class AIEngine:
             _,score=self._match(emb,{user_id:self.voice_db[user_id]} if user_id in self.voice_db else {})
             return {"ok":score>=config.VOICE_THRESHOLD,"score":score}
         except Exception as exc: return {"ok":False,"score":0,"error":str(exc)}
-
-    def enroll_face(self,user_id,image):
-        emb=self._embedding("recognition",image,(112,112),[.5]*3,[.5]*3)
-        if emb is None: raise RuntimeError("Model 2 chưa sẵn sàng")
-        with self.lock:
-            previous=self.face_db.get(user_id)
-            if previous is None:
-                updated=emb.reshape(1,-1)
-            else:
-                old=np.asarray(previous,dtype=np.float32)
-                if old.size==0: old=emb.reshape(0,-1)
-                elif old.ndim==1: old=old.reshape(1,-1)
-                if old.shape[1]!=emb.size:
-                    raise RuntimeError(f"Embedding cũ của {user_id} có chiều {old.shape[1]}, model trả {emb.size}")
-                updated=np.concatenate((old,emb.reshape(1,-1)),axis=0)
-            self.face_db[user_id]=updated
-            os.makedirs(os.path.dirname(config.FACE_DB_PATH),exist_ok=True)
-            temp_path=str(config.FACE_DB_PATH)+".tmp.npy"
-            np.save(temp_path,self.face_db,allow_pickle=True)
-            os.replace(temp_path,config.FACE_DB_PATH)
-            return int(updated.shape[0])
 
     def enroll_voice(self,user_id,samples,sample_rate):
         if len(samples)<3: raise ValueError("Cần đủ 3 mẫu giọng nói")
