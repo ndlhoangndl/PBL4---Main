@@ -180,25 +180,33 @@ class AIEngine:
         except Exception as exc: return {"ok":False,"score":0,"error":str(exc)}
 
     def enroll_face(self,user_id,image):
-        emb=self._embedding("recognition",image,(112,112),[.5]*3,[.5]*3)
-        if emb is None: raise RuntimeError("Model 2 chưa sẵn sàng")
+        total,_=self.enroll_face_batch(user_id,[image])
+        return total
+
+    def enroll_face_batch(self,user_id,images):
+        embeddings=[]
+        for image in images:
+            emb=self._embedding("recognition",image,(112,112),[.5]*3,[.5]*3)
+            if emb is not None: embeddings.append(emb)
+        if not embeddings: raise RuntimeError("Không trích được embedding khuôn mặt")
+        new=np.stack(embeddings).astype(np.float32)
         with self.lock:
             previous=self.face_db.get(user_id)
             if previous is None:
-                updated=emb.reshape(1,-1)
+                updated=new
             else:
                 old=np.asarray(previous,dtype=np.float32)
-                if old.size==0: old=emb.reshape(0,-1)
+                if old.size==0: old=np.empty((0,new.shape[1]),dtype=np.float32)
                 elif old.ndim==1: old=old.reshape(1,-1)
-                if old.shape[1]!=emb.size:
-                    raise RuntimeError(f"Embedding cũ của {user_id} có chiều {old.shape[1]}, model trả {emb.size}")
-                updated=np.concatenate((old,emb.reshape(1,-1)),axis=0)
+                if old.shape[1]!=new.shape[1]:
+                    raise RuntimeError(f"Embedding cũ của {user_id} có chiều {old.shape[1]}, model trả {new.shape[1]}")
+                updated=np.concatenate((old,new),axis=0)
             self.face_db[user_id]=updated
             os.makedirs(os.path.dirname(config.FACE_DB_PATH),exist_ok=True)
             temp_path=str(config.FACE_DB_PATH)+".tmp.npy"
             np.save(temp_path,self.face_db,allow_pickle=True)
             os.replace(temp_path,config.FACE_DB_PATH)
-            return int(updated.shape[0])
+            return int(updated.shape[0]),int(new.shape[0])
 
     def enroll_voice(self,user_id,samples,sample_rate):
         if len(samples)<3: raise ValueError("Cần đủ 3 mẫu giọng nói")

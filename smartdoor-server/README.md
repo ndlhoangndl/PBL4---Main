@@ -8,8 +8,8 @@ Model, checkpoint và face/voice database nằm trong thư mục `models/Model 1
 
 - Thiếu Model 1/2/4 thì server vẫn chạy và báo trạng thái chưa sẵn sàng; chỉ Model 3 được bypass an toàn.
 - Output Model 1 được diễn giải theo YOLO dạng center-x/center-y/width/height. Cần đối chiếu metadata của file ONNX thực tế nếu exporter dùng định dạng khác.
-- Đăng ký khuôn mặt nhận ảnh upload và trích embedding, có thể gửi nhiều ảnh với cùng `user_id`. Việc đăng ký giọng nói đang trả HTTP 501 do chữ ký embedding của model cần được xác nhận; không lưu nhầm embedding xác thực.
-- Pipeline âm thanh dùng scipy/STFT và filterbank Mel tương đương; số khung phụ thuộc padding của STFT. Model có thể yêu cầu đúng 301 frame và layout khác, cần xác nhận input metadata để bật Model 4.
+- Tab Đăng ký mới lấy tối đa 12 khung hình từ luồng camera trong 5 giây; backend bỏ khung không phát hiện mặt, mặt quá nhỏ hoặc ảnh bị mờ rồi nối các embedding còn lại vào ID. Có thể đăng ký bằng ảnh tải lên.
+- Đăng ký và xác thực giọng nói dùng pipeline Log-Mel 64×301 và Model 4 ONNX; cần đăng ký đủ mẫu giọng trước khi bật xác thực hai lớp.
 - ESP32 protocol dùng JSON heartbeat/telemetry và `FRAME` base64; camera MJPEG được đọc bằng OpenCV.
 
 `SMARTDOOR_HOST`, `SMARTDOOR_PORT`, `SMARTDOOR_MODEL_ROOT`, `ESP32_CAM_URL` là các biến cấu hình tùy chọn.

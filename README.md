@@ -24,6 +24,6 @@
 
 ## Vận hành
 
-Chọn **ESP32-CAM** trong nguồn camera, nhập URL của board nếu địa chỉ DHCP đổi, rồi chọn chế độ FACE_ONLY hoặc FACE_AND_VOICE_2FA. Tab **Đăng ký mới** cho phép chụp mẫu bổ sung từ camera đang chọn; mỗi lần chụp nối thêm embedding vào ID đó. Nút khóa khẩn cấp gửi lệnh LOCK xuống ESP32.
+Chọn webcam laptop hoặc **ESP32-CAM** trong nguồn camera, rồi chọn chế độ FACE_ONLY hoặc FACE_AND_VOICE_2FA. Tab **Đăng ký mới** cho phép quét luồng camera 5 giây để lấy nhiều khung hình rõ; các embedding đạt chất lượng được nối vào ID hiện có. Có thể tải ảnh tĩnh để đăng ký dự phòng. Nút khóa khẩn cấp gửi lệnh LOCK xuống ESP32.
 
 Lưu ý: relay điều khiển tải vật lý 12 V. Thử hệ thống trước với tải an toàn, không chạm dây nguồn khi đang cấp điện.

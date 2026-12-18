@@ -1,5 +1,5 @@
 """SmartDoor AIoT FastAPI server."""
-import asyncio, base64, time, os, json
+import asyncio, base64, time, os, json, binascii
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 import cv2, numpy as np
@@ -161,6 +161,36 @@ async def enroll_face_current(payload:dict):
     try: count=engine.enroll_face(user_id,crop)
     except RuntimeError as e: raise HTTPException(503,str(e))
     database.upsert_member(user_id,display_name); return {"ok":True,"user_id":user_id,"samples":count}
+@app.post("/api/enroll/face/video-frames")
+async def enroll_face_video_frames(payload:dict):
+    user_id=str(payload.get("user_id","")).strip(); display_name=str(payload.get("display_name","")).strip()
+    frames=payload.get("frames",[])
+    if not user_id: raise HTTPException(400,"Cần mã người dùng")
+    if not isinstance(frames,list) or not 3<=len(frames)<=12:
+        raise HTTPException(400,"Cần từ 3 đến 12 khung hình trong video")
+    crops=[]; rejected=0
+    for encoded in frames:
+        try:
+            if not isinstance(encoded,str): raise ValueError("frame không hợp lệ")
+            raw=base64.b64decode(encoded.split(",",1)[-1],validate=True)
+            frame=cv2.imdecode(np.frombuffer(raw,np.uint8),cv2.IMREAD_COLOR)
+            if frame is None: raise ValueError("ảnh không hợp lệ")
+            found=engine.detect(frame)
+            if not found: rejected+=1; continue
+            det=max(found,key=lambda d:d["confidence"]); x1,y1,x2,y2=map(int,det["box"])
+            if min(x2-x1,y2-y1)<56: rejected+=1; continue
+            h,w=frame.shape[:2]; mx=max(1,(x2-x1)//10); my=max(1,(y2-y1)//10)
+            crop=frame[max(0,y1-my):min(h,y2+my),max(0,x1-mx):min(w,x2+mx)]
+            if crop.size==0 or cv2.Laplacian(cv2.cvtColor(crop,cv2.COLOR_BGR2GRAY),cv2.CV_64F).var()<24:
+                rejected+=1; continue
+            crops.append(crop)
+        except (ValueError,binascii.Error,cv2.error):
+            rejected+=1
+    if not crops: raise HTTPException(422,"Video chưa có khung hình khuôn mặt đủ rõ; hãy nhìn camera và thử quay lại")
+    try: total,added=engine.enroll_face_batch(user_id,crops)
+    except RuntimeError as e: raise HTTPException(503,str(e))
+    database.upsert_member(user_id,display_name)
+    return {"ok":True,"user_id":user_id,"samples":total,"added":added,"rejected":rejected}
 @app.post("/api/verify-voice")
 async def verify_voice(payload:dict):
     pending=state["voice_pending"]; user=payload.get("user_id") or (pending or {}).get("user")
