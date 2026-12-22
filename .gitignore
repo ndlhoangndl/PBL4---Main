@@ -9,3 +9,9 @@ latest_esp32.jpg
 smartdoor-server/camera_settings.json
 smartdoor-server/static/captures/
 wifi_config.h
+
+# Local hardware workspace (contains local settings and duplicate assets)
+/SmartDoor_Ready/
+
+# Large local Whisper weights
+smartdoor-server/models/Model 4/model.bin

@@ -9,13 +9,17 @@ try:
     import onnxruntime as ort
 except ImportError:
     ort = None
+try:
+    from faster_whisper import WhisperModel
+except ImportError:
+    WhisperModel = None
 
 class AIEngine:
     def __init__(self):
         self.lock = threading.RLock()
         self.sessions = {}
         self.face_db = {}
-        self.voice_db = {}
+        self.speech_model = None
         self.status = {}
         self.reload()
 
@@ -40,12 +44,38 @@ class AIEngine:
                 "face": self._session("Model 1", config.MODEL1_PATH, True),
                 "recognition": self._session("Model 2", config.MODEL2_PATH, True),
                 "antispoof": self._session("Model 3", config.MODEL3_PATH),
-                "voice": self._session("Model 4", config.MODEL4_PATH),
             }
             self.antispoof_enabled = self.sessions["antispoof"] is not None
             self.face_db = self._load_db(config.FACE_DB_PATH)
-            self.voice_db = self._load_db(config.VOICE_DB_PATH, create=True)
+            self.speech_model = None
+            if not os.path.exists(config.MODEL4_PATH):
+                self.status["Model 4"] = "Thiếu model Whisper (model.bin)"
+            elif WhisperModel is None:
+                self.status["Model 4"] = "Cần cài faster-whisper"
+            else:
+                try:
+                    self.speech_model = WhisperModel(str(config.MODEL4_PATH.parent), device="cpu", compute_type="int8", cpu_threads=max(1,min(6,os.cpu_count() or 2)))
+                    self.status["Model 4"] = "Whisper · nhận dạng tiếng Việt"
+                except Exception as exc:
+                    self.status["Model 4"] = f"Lỗi nạp Whisper: {exc}"
             return self.status.copy()
+
+    def transcribe_speech(self, samples, sample_rate):
+        if self.speech_model is None:
+            raise RuntimeError("Model 4 Whisper chưa sẵn sàng; kiểm tra model.bin và faster-whisper")
+        audio=np.asarray(samples,dtype=np.float32).reshape(-1)
+        sample_rate=int(sample_rate)
+        if not sample_rate <= len(audio) <= 20*sample_rate or not np.isfinite(audio).all():
+            raise ValueError("Âm thanh cần dài 1–20 giây và có dữ liệu hợp lệ")
+        if not 8000 <= sample_rate <= 96000:
+            raise ValueError("Tần số lấy mẫu không hợp lệ")
+        if sample_rate!=16000:
+            from scipy.signal import resample_poly
+            from math import gcd
+            divisor=gcd(sample_rate,16000)
+            audio=resample_poly(audio,16000//divisor,int(sample_rate)//divisor).astype(np.float32)
+        segments,_info=self.speech_model.transcribe(audio,language="vi",beam_size=5,temperature=0.0,vad_filter=False,initial_prompt="Chỉ nghe và chép các chữ số tiếng Việt: không, một, hai, ba, bốn, năm, sáu, bảy, tám, chín. Người nói đọc từng chữ số riêng lẻ.")
+        return " ".join(segment.text.strip() for segment in segments).strip()
 
     def _load_db(self, path, create=False):
         try:
@@ -130,6 +160,20 @@ class AIEngine:
             except Exception: continue
         return best,best_score
 
+    def find_duplicate_face(self, user_id, images, allow_same_user=False):
+        """Return a stored match, optionally allowing more samples for the same ID."""
+        with self.lock:
+            known_faces={key:value for key,value in self.face_db.items() if not allow_same_user or key!=user_id}
+        if not known_faces: return None
+        best_user=None; best_score=0.0
+        for image in images:
+            embedding=self._embedding("recognition",image,(112,112),[.5,.5,.5],[.5,.5,.5])
+            user,score=self._match(embedding,known_faces)
+            if user is not None and score>best_score: best_user,best_score=user,score
+        if best_user is not None and best_score>=config.FACE_THRESHOLD:
+            return {"user_id":best_user,"score":float(best_score)}
+        return None
+
     def inspect_face(self, frame, box):
         h,w=frame.shape[:2]; x1,y1,x2,y2=[int(v) for v in box]
         mx,my=max(1,(x2-x1)//10),max(1,(y2-y1)//10)
@@ -145,39 +189,6 @@ class AIEngine:
         emb=self._embedding("recognition",crop,(112,112),[.5,.5,.5],[.5,.5,.5])
         user,score=self._match(emb,self.face_db)
         return {"user":user if score>=config.FACE_THRESHOLD else None,"face_score":score,"spoof_score":spoof,"real":real}
-
-    def _voice_embedding(self, samples, sample_rate):
-        if not self.sessions.get("voice"): raise RuntimeError("Model 4 chưa sẵn sàng")
-        from scipy.signal import resample_poly
-        from scipy.signal.windows import hann
-        from scipy.fft import rfft
-        audio=np.asarray(samples,dtype=np.float32).reshape(-1)
-        if not audio.size: raise ValueError("Mẫu âm thanh trống")
-        if sample_rate!=16000: audio=resample_poly(audio,16000,int(sample_rate)).astype(np.float32)
-        peak=float(np.max(np.abs(audio))); audio=audio*(.9/peak) if peak>0 else audio
-        if len(audio)<48000: audio=np.pad(audio,(0,48000-len(audio)))
-        elif len(audio)>48000:
-            start=(len(audio)-48000)//2; audio=audio[start:start+48000]
-        padded=np.pad(audio,(256,256)); frames=np.lib.stride_tricks.sliding_window_view(padded,512)[::160]
-        spec=np.abs(rfft(frames*hann(512,sym=False),axis=1))**2
-        hz=np.linspace(0,8000,257); mel=lambda f:2595*np.log10(1+f/700)
-        edges=mel(np.linspace(0,8000,66)); banks=np.zeros((64,257),np.float32)
-        for m in range(64):
-            l,c,r=edges[m:m+3]
-            banks[m]=np.maximum(0,np.minimum((hz-l)/(c-l),(r-hz)/(r-c)))
-        feat=np.log(spec@banks.T+1e-6).T
-        feat=(feat-feat.mean())/(feat.std()+1e-6)
-        if feat.shape!=(64,301): raise ValueError(f"Log-Mel sai shape {feat.shape}; cần (64, 301)")
-        sess=self.sessions["voice"]; inp=next((i.name for i in sess.get_inputs() if i.name=="mel_input"),sess.get_inputs()[0].name)
-        emb=sess.run(None,{inp:feat[None,None].astype(np.float32)})[0].reshape(-1).astype(np.float32)
-        return emb/max(float(np.linalg.norm(emb)),1e-9)
-
-    def verify_voice(self, samples, sample_rate, user_id):
-        try:
-            emb=self._voice_embedding(samples,sample_rate)
-            _,score=self._match(emb,{user_id:self.voice_db[user_id]} if user_id in self.voice_db else {})
-            return {"ok":score>=config.VOICE_THRESHOLD,"score":score}
-        except Exception as exc: return {"ok":False,"score":0,"error":str(exc)}
 
     def enroll_face(self,user_id,image):
         total,_=self.enroll_face_batch(user_id,[image])
@@ -207,17 +218,3 @@ class AIEngine:
             np.save(temp_path,self.face_db,allow_pickle=True)
             os.replace(temp_path,config.FACE_DB_PATH)
             return int(updated.shape[0]),int(new.shape[0])
-
-    def enroll_voice(self,user_id,samples,sample_rate):
-        if len(samples)<3: raise ValueError("Cần đủ 3 mẫu giọng nói")
-        embeddings=np.stack([self._voice_embedding(sample,sample_rate) for sample in samples])
-        new=np.mean(embeddings,axis=0); new/=max(float(np.linalg.norm(new)),1e-9)
-        with self.lock:
-            old=self.voice_db.get(user_id)
-            updated=new.reshape(1,-1) if old is None else np.concatenate((np.asarray(old,dtype=np.float32).reshape(-1,new.size),new.reshape(1,-1)),axis=0)
-            self.voice_db[user_id]=updated
-            os.makedirs(os.path.dirname(config.VOICE_DB_PATH),exist_ok=True)
-            temp_path=str(config.VOICE_DB_PATH)+".tmp.npy"
-            np.save(temp_path,self.voice_db,allow_pickle=True)
-            os.replace(temp_path,config.VOICE_DB_PATH)
-            return int(updated.shape[0])
