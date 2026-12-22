@@ -19,6 +19,10 @@ class ESP32Bridge:
         cap=None; active=None
         while self.running:
             source=self.source
+            if source=="esp32" and self.esp_socket:
+                if cap: cap.release()
+                cap=None; active=None; time.sleep(.15)
+                continue
             if source=="esp32" and self.url.rstrip("/").endswith(":81/stream"):
                 # Some ESP32 camera webservers expose port 81 to browsers only.
                 # Their /capture endpoint still returns a fresh JPEG per request.
@@ -29,7 +33,9 @@ class ESP32Bridge:
                         data=response.read()
                     frame=cv2.imdecode(np.frombuffer(data,np.uint8),cv2.IMREAD_COLOR)
                     if frame is not None:
-                        with self.lock: self.latest=frame; self.latest_source="esp32"; self.latest_at=time.monotonic()
+                        with self.lock:
+                            if self.source=="esp32" and not self.esp_socket:
+                                self.latest=frame; self.latest_source="esp32"; self.latest_at=time.monotonic()
                     time.sleep(.12)
                 except Exception:
                     time.sleep(.5)
@@ -40,7 +46,9 @@ class ESP32Bridge:
             if cap and cap.isOpened():
                 ok,frame=cap.read()
                 if ok:
-                    with self.lock: self.latest=frame; self.latest_source=source; self.latest_at=time.monotonic()
+                    with self.lock:
+                        if self.source==source and (source!="esp32" or not self.esp_socket):
+                            self.latest=frame; self.latest_source=source; self.latest_at=time.monotonic()
                 else:
                     cap.release(); cap=None; active=None; time.sleep(1.5)
             else:
@@ -50,7 +58,12 @@ class ESP32Bridge:
     def frame(self):
         with self.lock:
             if self.latest is None or self.latest_at is None or time.monotonic()-self.latest_at>3: return None
-            return self.latest.copy()
+            frame, source = self.latest, self.latest_source
+
+        # The door camera is mounted upside down. Normalize before inference and display.
+        if source == "esp32":
+            return cv2.rotate(frame, cv2.ROTATE_180)
+        return frame.copy()
     def frame_source(self):
         with self.lock: return self.latest_source if self.latest_at is not None and time.monotonic()-self.latest_at<=3 else None
     async def add_client(self,ws): self.clients.add(ws)

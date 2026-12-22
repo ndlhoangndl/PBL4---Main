@@ -1,9 +1,10 @@
 """SmartDoor AIoT FastAPI server."""
 import asyncio, base64, time, os, json, binascii, secrets, re, unicodedata
+import logging
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 import cv2, numpy as np
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException, UploadFile, File, Form, Request
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException, UploadFile, File, Form, Request, BackgroundTasks
 from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
 import config, database
@@ -11,7 +12,24 @@ from ai_engine import AIEngine
 from esp32_bridge import ESP32Bridge
 
 engine=AIEngine(); bridge=None
-clients=set(); state={"mode":"FACE_ONLY","locked":True,"unlock_until":0,"last_unlock":0,"voice_pending":None,"mic_capture_requested":False,"mic_last_poll":0,"spoof_streak":0,"face_threshold":config.FACE_THRESHOLD,"spoof_threshold":config.ANTISPOOF_THRESHOLD,"unlock_duration":config.UNLOCK_DURATION}
+clients=set(); state={"mode":"FACE_ONLY","locked":True,"unlock_until":0,"last_unlock":0,"voice_pending":None,"mic_last_poll":0,"spoof_streak":0,"face_threshold":config.FACE_THRESHOLD,"spoof_threshold":config.ANTISPOOF_THRESHOLD,"unlock_duration":config.UNLOCK_DURATION}
+
+MIC_START_DELAY=2
+MIC_RECORD_SECONDS=7
+MIC_UPLOAD_TIMEOUT=12
+DISCOVERY_PORT=42100
+DISCOVERY_REQUEST=b"PBL4_SMARTDOOR_DISCOVER_V1"
+logger=logging.getLogger("uvicorn.error")
+
+class SmartDoorDiscovery(asyncio.DatagramProtocol):
+    def connection_made(self, transport):
+        self.transport=transport
+        self.reply=f"PBL4_SMARTDOOR_V1 {config.PORT}".encode("ascii")
+
+    def datagram_received(self, data, addr):
+        if data==DISCOVERY_REQUEST:
+            self.transport.sendto(self.reply, addr)
+
 @asynccontextmanager
 async def lifespan(app):
     global bridge
@@ -21,10 +39,24 @@ async def lifespan(app):
         settings=json.loads(config.CAMERA_SETTINGS_PATH.read_text(encoding="utf-8").lstrip("\ufeff"))
         bridge.set_source(settings.get("source","webcam"),settings.get("url",config.ESP32_CAM_URL))
     except (OSError,ValueError,TypeError): pass
+    discovery=None
+    try:
+        loop=asyncio.get_running_loop()
+        discovery, _=await loop.create_datagram_endpoint(
+            SmartDoorDiscovery, local_addr=(config.HOST, DISCOVERY_PORT)
+        )
+        logger.info("SmartDoor LAN discovery: UDP %d", DISCOVERY_PORT)
+    except OSError as exc:
+        logger.warning("SmartDoor LAN discovery could not bind UDP %d: %s", DISCOVERY_PORT, exc)
+
     task=asyncio.create_task(camera_loop())
-    yield
-    task.cancel()
-    bridge.running=False
+    try:
+        yield
+    finally:
+        if discovery is not None:
+            discovery.close()
+        task.cancel()
+        bridge.running=False
 app=FastAPI(title="SmartDoor AIoT",lifespan=lifespan)
 app.mount("/static",StaticFiles(directory=config.STATIC_DIR),name="static")
 
@@ -49,11 +81,12 @@ def crop_detected_face(frame):
     if crop.size==0: raise HTTPException(422,"Vùng khuôn mặt không hợp lệ")
     return crop
 
-async def unlock(user="remote"):
+async def unlock(user="remote", *, auth_method="remote"):
     now=time.monotonic()
     if now-state["last_unlock"] < config.UNLOCK_COOLDOWN: return False
     state["last_unlock"]=now; state["locked"]=False; state["unlock_until"]=now+state["unlock_duration"]
-    await bridge.send_command({"event":"DOOR_COMMAND","action":"UNLOCK","user":user,"duration_sec":state["unlock_duration"]})
+    await bridge.send_command({"event":"DOOR_COMMAND","action":"UNLOCK","user":user,
+                               "auth_method":auth_method,"duration_sec":state["unlock_duration"]})
     await publish({"type":"lock","locked":False,"until":state["unlock_until"],"user":user})
     return True
 
@@ -68,20 +101,34 @@ async def set_auth_mode(mode, source="web"):
         pending={"code":code,"until":time.monotonic()+config.VOICE_TIMEOUT,"user":"voice-code","info":{"user":"Xác thực mã giọng nói"}}
         state["voice_pending"]=pending
         response.update({"code":code,"seconds":config.VOICE_TIMEOUT})
+        if source=="hardware":
+            response["mic_state"]="preparing" if engine.speech_model is not None else "model_missing"
     await bridge.send_command({"event":"AUTH_MODE","mode":mode})
     await publish({"type":"mode",**response})
+    if response.get("mic_state")=="preparing" and state["voice_pending"] is pending:
+        pending["mic_capture_at"]=time.monotonic()+MIC_START_DELAY
     return response
 
 async def camera_loop():
     previous_frame_time=time.monotonic()
     access_latched=False
     last_known_face=time.monotonic()
+    last_presence=None
+    last_presence_at=0
     while True:
         frame=bridge.frame()
+        mode=state["mode"]
+        detections=engine.detect(frame) if frame is not None and (mode=="FACE_ONLY" or bridge.esp_socket) else []
+        present=bool(detections)
+        now=time.monotonic()
+        if bridge.esp_socket and (present!=last_presence or now-last_presence_at>=1):
+            await bridge.send_command({"event":"CAMERA_PRESENCE","present":present})
+            last_presence=present
+            last_presence_at=now
         if frame is not None:
-            detections=engine.detect(frame) if state["mode"]=="FACE_ONLY" else []; boxes=[]
+            boxes=[]
             known_this_frame=False
-            for det in detections:
+            for det in detections if mode=="FACE_ONLY" else ():
                 info=engine.inspect_face(frame,det["box"]); info["box"]=det["box"]; info["detection_score"]=det["confidence"]
                 info["label"]=info["user"] or ("Giả mạo" if info["spoof_score"] is not None and not info["real"] else "Người lạ")
                 info["kind"]="known" if info["user"] and info["real"] else ("spoof" if not info["real"] else "unknown")
@@ -94,7 +141,7 @@ async def camera_loop():
                 if info["user"] and info["real"]:
                     known_this_frame=True
                     last_known_face=time.monotonic()
-                    if state["mode"]=="FACE_ONLY" and not access_latched and await unlock(info["user"]):
+                    if state["mode"]=="FACE_ONLY" and not access_latched and await unlock(info["user"],auth_method="face"):
                         await event("Mở cửa thành công",info,frame)
                         access_latched=True
             if not known_this_frame and time.monotonic()-last_known_face>1.2:
@@ -107,11 +154,15 @@ async def camera_loop():
                 await publish(payload)
         now=time.monotonic()
         if not state["locked"] and now>=state["unlock_until"]:
-            state["locked"]=True; await bridge.send_command({"event":"DOOR_COMMAND","action":"LOCK"}); await publish({"type":"lock","locked":True})
+            state["locked"]=True; await bridge.send_command({"event":"DOOR_COMMAND","action":"LOCK","reason":"timeout"}); await publish({"type":"lock","locked":True})
         pending=state["voice_pending"]
         if pending and now>pending["until"]:
             state["voice_pending"]=None
             await publish({"type":"voice_expired"})
+        elif pending and pending.get("mic_upload_until",float("inf"))<=now:
+            pending.pop("mic_upload_until")
+            await publish({"type":"mic_capture","phase":"error",
+                           "message":"Chưa nhận được âm thanh từ ESP32. Kiểm tra dây mic và Serial Monitor."})
         await asyncio.sleep(.04)
 
 @app.get("/",response_class=HTMLResponse)
@@ -121,7 +172,7 @@ async def index():
 async def status():
     pending=state["voice_pending"]
     challenge={"code":pending["code"],"seconds":max(0,int(pending["until"]-time.monotonic()))} if pending and state["mode"]=="VOICE_CODE" else None
-    return {"models":engine.status,"antispoof_enabled":engine.antispoof_enabled,"camera_source":bridge.source,"camera_url":bridge.url,"camera_has_frame":bridge.frame() is not None,"camera_frame_source":bridge.frame_source(),"mode":state["mode"],"voice_challenge":challenge,"locked":state["locked"],"telemetry":bridge.telemetry,"thresholds":{k:state[k] for k in ("face_threshold","spoof_threshold","unlock_duration")}}
+    return {"models":engine.status,"antispoof_enabled":engine.antispoof_enabled,"camera_source":bridge.source,"camera_url":bridge.url,"camera_has_frame":bridge.frame() is not None,"camera_frame_source":bridge.frame_source(),"mode":state["mode"],"voice_challenge":challenge,"mic_online":time.monotonic()-state["mic_last_poll"]<=5,"locked":state["locked"],"telemetry":bridge.telemetry,"thresholds":{k:state[k] for k in ("face_threshold","spoof_threshold","unlock_duration")}}
 @app.post("/api/models/reload")
 async def reload_models(): return {"models":engine.reload(),"antispoof_enabled":engine.antispoof_enabled}
 @app.post("/api/camera")
@@ -213,6 +264,25 @@ async def enroll_face_video_frames(payload:dict):
     except RuntimeError as e: raise HTTPException(503,str(e))
     database.upsert_member(user_id,display_name)
     return {"ok":True,"user_id":user_id,"samples":total,"added":added,"rejected":rejected}
+def require_current_voice_code(pending):
+    if state["mode"]!="VOICE_CODE" or state["voice_pending"] is not pending:
+        raise HTTPException(409,"Mã đọc đã thay đổi. Hãy thu âm lại bằng mã hiện trên web")
+    if time.monotonic()>pending["until"]:
+        state["voice_pending"]=None
+        raise HTTPException(408,"Mã đọc đã hết hạn. Hãy tạo mã mới")
+
+async def reject_voice_code(pending):
+    await bridge.send_command({"event":"VOICE_CODE_REJECTED"})
+    await event("Từ chối mã đọc",pending.get("info",{}))
+
+async def unlock_with_voice_code(pending):
+    # Consume this challenge before the first await that may send an unlock.
+    state["voice_pending"]=None
+    if not await unlock(pending["user"],auth_method="voice_code"):
+        state["voice_pending"]=pending
+        raise HTTPException(429,"Đang trong thời gian chờ giữa các lần mở khóa")
+    await event("Mở cửa thành công",pending.get("info",{}))
+
 @app.post("/api/verify-voice")
 async def verify_voice(payload:dict):
     pending=state["voice_pending"]
@@ -226,15 +296,12 @@ async def verify_voice(payload:dict):
     try: transcript=await asyncio.to_thread(engine.transcribe_speech,samples,int(payload.get("sample_rate",16000)))
     except RuntimeError as e: raise HTTPException(503,str(e))
     except (ValueError,TypeError) as e: raise HTTPException(400,str(e))
-    spoken=normalize_spoken_code(transcript)
-    if spoken != pending["code"]:
-        await event("Từ chối mã đọc",pending.get("info",{}))
+    require_current_voice_code(pending)
+    if normalize_spoken_code(transcript)!=pending["code"]:
+        await reject_voice_code(pending)
         raise HTTPException(401,f"Mã nghe được chưa khớp. Whisper nhận: {transcript or 'không nhận ra lời nói'}")
-    user=pending["user"]
-    if not await unlock(user): raise HTTPException(429,"Đang trong thời gian chờ giữa các lần mở khóa")
-    state["voice_pending"]=None
-    await event("Mở cửa thành công",pending.get("info",{}))
-    return {"ok":True,"user":user,"transcript":transcript}
+    await unlock_with_voice_code(pending)
+    return {"ok":True,"user":pending["user"],"transcript":transcript}
 
 @app.post("/api/verify-voice-pcm")
 async def verify_voice_pcm(request:Request, sample_rate:int=16000):
@@ -246,39 +313,65 @@ async def verify_voice_pcm(request:Request, sample_rate:int=16000):
         state["voice_pending"]=None
         raise HTTPException(408,"Mã đọc đã hết hạn; hãy tạo mã mới")
     raw=await request.body()
-    if len(raw)<sample_rate*2 or len(raw)>20*sample_rate*2 or len(raw)%2:
-        raise HTTPException(400,"PCM cần chứa từ 1 đến 20 giây âm thanh 16-bit")
+    require_current_voice_code(pending)
+    pending.pop("mic_upload_until",None)
+    pending.pop("mic_capture_at",None)
     if not 8000<=sample_rate<=96000: raise HTTPException(400,"Tần số lấy mẫu không hợp lệ")
-    samples=np.frombuffer(raw,dtype="<i2").astype(np.float32)/32768.0
+    if len(raw)<sample_rate*2 or len(raw)>20*sample_rate*2 or len(raw)%2:
+        message="Âm thanh từ ESP32 quá ngắn hoặc sai định dạng."
+        await publish({"type":"mic_capture","phase":"error","message":message})
+        raise HTTPException(400,message)
+    pcm=np.frombuffer(raw,dtype="<i2")
+    if int(pcm.max())-int(pcm.min())<=2:
+        message="Mic ESP32 gửi tín hiệu im lặng. Kiểm tra VDD 3,3 V, GND, L/R và dây SD vào GPIO40."
+        await publish({"type":"mic_capture","phase":"error","message":message})
+        raise HTTPException(422,message)
+    samples=pcm.astype(np.float32)/32768.0
+    await publish({"type":"mic_capture","phase":"checking"})
     try: transcript=await asyncio.to_thread(engine.transcribe_speech,samples,sample_rate)
-    except RuntimeError as e: raise HTTPException(503,str(e))
-    except (ValueError,TypeError) as e: raise HTTPException(400,str(e))
-    spoken=normalize_spoken_code(transcript)
-    if spoken!=pending["code"]:
-        await event("Từ chối mã đọc",pending.get("info",{}))
+    except RuntimeError as e:
+        await publish({"type":"mic_capture","phase":"error","message":str(e)})
+        raise HTTPException(503,str(e))
+    except (ValueError,TypeError) as e:
+        await publish({"type":"mic_capture","phase":"error","message":str(e)})
+        raise HTTPException(400,str(e))
+    require_current_voice_code(pending)
+    if normalize_spoken_code(transcript)!=pending["code"]:
+        await reject_voice_code(pending)
         await publish({"type":"voice_result","ok":False,"message":f"Whisper nghe: {transcript or 'không nhận ra lời nói'}"})
         raise HTTPException(401,f"Mã nghe được chưa khớp: {transcript or 'không nhận ra lời nói'}")
-    if not await unlock(pending["user"]): raise HTTPException(429,"Đang trong thời gian chờ giữa các lần mở khóa")
-    state["voice_pending"]=None
-    await event("Mở cửa thành công",pending.get("info",{}))
+    await unlock_with_voice_code(pending)
     await publish({"type":"voice_result","ok":True,"message":f"Đọc đúng mã ({transcript}); đã gửi lệnh mở cửa."})
     return {"ok":True,"transcript":transcript}
 
 @app.post("/api/voice/capture")
 async def request_mic_capture():
-    if state["mode"]!="VOICE_CODE" or not state["voice_pending"]:
+    pending=state["voice_pending"]
+    if state["mode"]!="VOICE_CODE" or not pending:
         raise HTTPException(409,"Hãy chọn Đọc mã 6 số và tạo mã mới trước")
-    if time.monotonic()-state["mic_last_poll"]>5:
+    require_current_voice_code(pending)
+    if engine.speech_model is None:
+        raise HTTPException(503,"Model Whisper chưa sẵn sàng.")
+    now=time.monotonic()
+    if now-state["mic_last_poll"]>5:
         raise HTTPException(503,"Chưa thấy ESP32 mic trên Wi-Fi. Kiểm tra Serial Monitor và Wi-Fi của board.")
-    state["mic_capture_requested"]=True
+    if pending.get("mic_upload_until",0)>now:
+        raise HTTPException(409,"Micro cửa đang thu âm.")
+    pending.setdefault("mic_capture_at",now)
     return {"ok":True,"message":"Đã yêu cầu ESP32 thu âm 7 giây"}
 
 @app.get("/api/voice/capture/poll")
-async def poll_mic_capture():
-    state["mic_last_poll"]=time.monotonic()
-    requested=bool(state["mic_capture_requested"])
-    state["mic_capture_requested"]=False
-    return {"capture":requested}
+async def poll_mic_capture(background_tasks:BackgroundTasks):
+    now=time.monotonic()
+    state["mic_last_poll"]=now
+    pending=state["voice_pending"]
+    if (state["mode"]!="VOICE_CODE" or not pending or now>pending["until"]
+            or now<pending.get("mic_capture_at",float("inf"))):
+        return {"capture":False}
+    pending.pop("mic_capture_at")
+    pending["mic_upload_until"]=now+MIC_UPLOAD_TIMEOUT
+    background_tasks.add_task(publish,{"type":"mic_capture","phase":"recording","seconds":MIC_RECORD_SECONDS})
+    return {"capture":True}
 
 def normalize_spoken_code(text):
     text=unicodedata.normalize("NFKD",str(text).casefold())
@@ -298,13 +391,19 @@ async def ws_ui(ws:WebSocket):
             msg=await ws.receive_json()
             if msg.get("action")=="ping": await ws.send_json({"type":"pong"})
     except WebSocketDisconnect: clients.discard(ws)
+async def toggle_hardware_auth_mode():
+    next_mode="VOICE_CODE" if state["mode"]=="FACE_ONLY" else "FACE_ONLY"
+    await set_auth_mode(next_mode,"hardware")
+
 @app.websocket("/ws/esp32")
 async def ws_esp32(ws:WebSocket):
     await ws.accept(); bridge.esp_socket=ws; bridge.set_source("esp32"); bridge.telemetry["online"]=True; await publish({"type":"esp32","online":True}); await publish({"type":"camera_source","source":"esp32","url":bridge.url})
     try:
         while True:
             message=await ws.receive()
+            if message["type"]=="websocket.disconnect": break
             if message.get("bytes") is not None:
+                if bridge.source!="esp32" or bridge.esp_socket is not ws: continue
                 frame=cv2.imdecode(np.frombuffer(message["bytes"],np.uint8),cv2.IMREAD_COLOR)
                 if frame is not None:
                     with bridge.lock: bridge.latest=frame; bridge.latest_source="esp32"; bridge.latest_at=time.monotonic()
@@ -314,7 +413,10 @@ async def ws_esp32(ws:WebSocket):
             if data.get("event") in ("HEARTBEAT","TELEMETRY"):
                 bridge.telemetry.update({"door":data.get("door",bridge.telemetry["door"]),"rssi":data.get("rssi",bridge.telemetry["rssi"]),"online":True})
                 await publish({"type":"telemetry","telemetry":bridge.telemetry})
-            elif data.get("event")=="FRAME" and data.get("image"):
+            elif data.get("event")=="AUTH_MODE_TOGGLE" and bridge.esp_socket is ws:
+                await toggle_hardware_auth_mode()
+            elif (data.get("event")=="FRAME" and data.get("image")
+                  and bridge.source=="esp32" and bridge.esp_socket is ws):
                 raw=base64.b64decode(data["image"]); frame=cv2.imdecode(np.frombuffer(raw,np.uint8),cv2.IMREAD_COLOR)
                 if frame is not None:
                     with bridge.lock: bridge.latest=frame; bridge.latest_source="esp32"; bridge.latest_at=time.monotonic()
@@ -337,8 +439,7 @@ async def ws_esp32_control(ws:WebSocket):
                     await set_auth_mode(data["mode"],"hardware")
                 await publish({"type":"telemetry","telemetry":bridge.telemetry})
             elif data.get("event")=="AUTH_MODE_TOGGLE":
-                next_mode="VOICE_CODE" if state["mode"]=="FACE_ONLY" else "FACE_ONLY"
-                await set_auth_mode(next_mode,"hardware")
+                await toggle_hardware_auth_mode()
     except WebSocketDisconnect: pass
     finally:
         if bridge.controller_socket is ws: bridge.controller_socket=None
