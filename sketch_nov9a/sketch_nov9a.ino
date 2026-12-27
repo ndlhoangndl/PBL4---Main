@@ -21,6 +21,7 @@
 #include "../wifi_config.h"
 #endif
 #include "sound_data.h"
+#include "sound_data_voice_correct.h"
 #include "sound_data_wrong.h"
 
 constexpr int INSIDE_BUTTON = 1;
@@ -37,6 +38,9 @@ constexpr int AMP_WS = 20;
 constexpr int AMP_DATA = 47;
 
 constexpr uint32_t LOCK_AFTER_CLOSE_MS = 5000;
+constexpr uint32_t LOCK_IF_NOT_OPENED_MS = 10000;
+constexpr uint16_t WRONG_BEEP_MS = 500;
+constexpr uint16_t WRONG_BEEP_GAP_MS = 150;
 constexpr uint32_t DOOR_OPEN_ALERT_MS = 30000;
 constexpr uint32_t LOCKOUT_MS = 30000;
 constexpr uint8_t MAX_WRONG_ATTEMPTS = 3;
@@ -92,7 +96,22 @@ enum class DoorEvent : uint8_t {
 
 struct ServerEvent {
   DoorEvent type;
-  uint32_t unlockWindowMs;
+  uint32_t commandId;
+};
+
+enum class DoorResult : uint8_t { Ok, Lockout, DoorOpen, AlreadyUnlocked, ServoUnavailable, Busy };
+
+struct DoorReply {
+  uint32_t commandId;
+  DoorResult result;
+};
+
+struct DoorSnapshot {
+  bool closed;
+  bool unlocked;
+  bool servoReady;
+  bool lockout;
+  uint32_t lockoutStartedAt;
 };
 
 struct ServerEndpoint {
@@ -105,7 +124,7 @@ String serverUrl(const ServerEndpoint &endpoint, const char *path);
 bool pollMicCapture(const ServerEndpoint &endpoint);
 void captureAndSend(I2SClass &mic, int16_t *pcm, const ServerEndpoint &endpoint);
 
-enum class Sound : uint8_t { Correct, Wrong };
+enum class Sound : uint8_t { Correct, VoiceCorrect, Wrong };
 void handleServerEvent(const ServerEvent &event, uint32_t now);
 void queueSound(Sound sound);
 void playMessage(Sound sound);
@@ -117,6 +136,8 @@ WebSocketsClient socket;
 QueueHandle_t commands;
 QueueHandle_t modeButtonRequests;
 QueueHandle_t serverEndpoint;
+QueueHandle_t doorSnapshots;
+QueueHandle_t doorReplies;
 QueueHandle_t sounds;
 std::atomic<bool> socketOnline{false};
 std::atomic<bool> lockoutActive{false};
@@ -129,7 +150,6 @@ bool waitingToLock = false;
 bool doorAlertSent = false;
 bool personPresent = false;
 uint32_t unlockedAt = 0;
-uint32_t unlockWindowMs = 0;
 uint32_t doorOpenedAt = 0;
 uint32_t doorClosedAt = 0;
 uint32_t lastPresenceAt = 0;
@@ -144,19 +164,59 @@ struct BuzzerPattern {
   bool sounding = false;
 } buzzer;
 
+bool voiceWarningSounding = false;
+bool deferredDoorWarning = false;
+uint16_t deferredConfirmationMs = 0;
+
 void startBuzzer(uint8_t pulses, uint16_t onMs, uint16_t offMs, uint32_t now) {
+  if (voiceWarningSounding) return;
   buzzer = {pulses, onMs, offMs, now, true};
   digitalWrite(BUZZER_PIN, HIGH);
 }
 
+void warnDoorOpen(uint32_t now) {
+  if (voiceWarningSounding) {
+    deferredDoorWarning = true;
+    return;
+  }
+  startBuzzer(2, 200, 150, now);
+}
+
+void soundUnlockConfirmation(uint16_t duration, uint32_t now) {
+  if (voiceWarningSounding) deferredConfirmationMs = duration;
+  else startBuzzer(1, duration, 0, now);
+}
+
+void soundWrongCode(uint32_t now) {
+  if (voiceWarningSounding) {
+    buzzer.pulses = min(255, buzzer.pulses + 5);
+    return;
+  }
+  startBuzzer(5, WRONG_BEEP_MS, WRONG_BEEP_GAP_MS, now);
+  voiceWarningSounding = true;
+}
+
 void updateBuzzer(uint32_t now) {
-  if (!buzzer.pulses) return;
+  if (!buzzer.pulses) {
+    if (now - buzzer.changedAt < WRONG_BEEP_GAP_MS) return;
+    if (deferredDoorWarning) {
+      deferredDoorWarning = false;
+      warnDoorOpen(now);
+    } else if (deferredConfirmationMs) {
+      const uint16_t duration = deferredConfirmationMs;
+      deferredConfirmationMs = 0;
+      soundUnlockConfirmation(duration, now);
+    }
+    return;
+  }
   const uint16_t duration = buzzer.sounding ? buzzer.onMs : buzzer.offMs;
   if (now - buzzer.changedAt < duration) return;
 
   if (buzzer.sounding && --buzzer.pulses == 0) {
     digitalWrite(BUZZER_PIN, LOW);
     buzzer.sounding = false;
+    voiceWarningSounding = false;
+    buzzer.changedAt = now;
     return;
   }
 
@@ -205,25 +265,32 @@ bool writeServo(int angle) {
   return servoReady && mcpwm_comparator_set_compare_value(servoComparator, map(angle, 0, 180, 500, 2400)) == ESP_OK;
 }
 
-void unlockDoor(uint32_t now, uint32_t windowMs) {
-  if (doorUnlocked || !writeServo(SERVO_OPEN)) return;
+bool isDoorClosed() {
+  return doorContact.active() && digitalRead(MC38_PIN) == LOW;
+}
+
+bool unlockDoor(uint32_t now) {
+  if (doorUnlocked || !writeServo(SERVO_OPEN)) return false;
   doorUnlocked = true;
   openedSinceUnlock = !doorContact.active();
   waitingToLock = false;
   doorAlertSent = false;
   unlockedAt = now;
-  unlockWindowMs = windowMs;
   doorOpenedAt = now;
   Serial.println("[CUA] Da mo chot.");
+  return true;
 }
 
-void lockDoor(uint32_t now) {
-  if (!doorUnlocked || !doorContact.active() || digitalRead(MC38_PIN) != LOW) return;
-  if (!writeServo(SERVO_LOCKED)) return;
+DoorResult lockDoor(uint32_t now) {
+  if (!isDoorClosed()) return DoorResult::DoorOpen;
+  if (!servoReady) return DoorResult::ServoUnavailable;
+  if (!doorUnlocked) return DoorResult::Ok;
+  if (!writeServo(SERVO_LOCKED)) return DoorResult::ServoUnavailable;
   doorUnlocked = false;
   waitingToLock = false;
   startBuzzer(1, 150, 0, now);
   Serial.println("[CUA] Da khoa chot.");
+  return DoorResult::Ok;
 }
 
 void updateDoor(uint32_t now) {
@@ -247,10 +314,10 @@ void updateDoor(uint32_t now) {
     }
   }
 
-  if (doorUnlocked && doorContact.active()) {
+  if (doorUnlocked && isDoorClosed()) {
     if (waitingToLock && now - doorClosedAt >= LOCK_AFTER_CLOSE_MS) {
       lockDoor(now);
-    } else if (!openedSinceUnlock && unlockWindowMs && now - unlockedAt >= unlockWindowMs) {
+    } else if (!openedSinceUnlock && now - unlockedAt >= LOCK_IF_NOT_OPENED_MS) {
       lockDoor(now);
     }
   }
@@ -263,49 +330,65 @@ void updateDoor(uint32_t now) {
 }
 
 void queueSound(Sound sound) {
-  xQueueOverwrite(sounds, &sound);
+  if (xQueueSend(sounds, &sound, 0) != pdTRUE) Serial.println("[AUDIO] Hang doi day.");
 }
 
-void handleServerEvent(const ServerEvent &event, uint32_t now) {
+void publishDoorSnapshot() {
+  const DoorSnapshot snapshot = {
+    isDoorClosed(), doorUnlocked, servoReady, lockoutActive.load(), lockoutStartedAt
+  };
+  xQueueOverwrite(doorSnapshots, &snapshot);
+}
+
+DoorResult applyServerEvent(const ServerEvent &event, uint32_t now) {
   switch (event.type) {
     case DoorEvent::Unlock:
     case DoorEvent::FaceUnlock:
     case DoorEvent::VoiceUnlock:
-      if (lockoutActive || doorUnlocked) return;
-      unlockDoor(now, event.unlockWindowMs);
-      if (!doorUnlocked) return;
-      if (event.type == DoorEvent::VoiceUnlock) {
-        wrongAttempts = 0;
-        startBuzzer(1, 500, 0, now);
-      }
+      if (lockoutActive) return DoorResult::Lockout;
+      if (doorUnlocked) return DoorResult::AlreadyUnlocked;
+      if (!unlockDoor(now)) return DoorResult::ServoUnavailable;
+      if (event.type == DoorEvent::VoiceUnlock) wrongAttempts = 0;
       if (event.type == DoorEvent::FaceUnlock || event.type == DoorEvent::VoiceUnlock) {
-        queueSound(Sound::Correct);
+        soundUnlockConfirmation(event.type == DoorEvent::FaceUnlock ? 150 : 500, now);
+        queueSound(event.type == DoorEvent::VoiceUnlock ? Sound::VoiceCorrect : Sound::Correct);
       }
-      break;
-    case DoorEvent::Lock:
-      if (doorContact.active()) lockDoor(now);
-      else startBuzzer(2, 100, 100, now);
-      break;
+      return DoorResult::Ok;
+    case DoorEvent::Lock: {
+      const DoorResult result = lockDoor(now);
+      if (result == DoorResult::DoorOpen) warnDoorOpen(now);
+      return result;
+    }
     case DoorEvent::Presence:
-      if (!personPresent && !buzzer.pulses) startBuzzer(1, 50, 0, now);
+      if (!personPresent && !buzzer.pulses && !deferredDoorWarning && !deferredConfirmationMs) {
+        startBuzzer(1, 50, 0, now);
+      }
       personPresent = true;
       lastPresenceAt = now;
-      break;
+      return DoorResult::Ok;
     case DoorEvent::Spoof:
       startBuzzer(3, 200, 150, now);
-      break;
+      return DoorResult::Ok;
     case DoorEvent::VoiceRejected:
-      if (lockoutActive) return;
+      if (lockoutActive) return DoorResult::Lockout;
       queueSound(Sound::Wrong);
+      soundWrongCode(now);
       if (++wrongAttempts >= MAX_WRONG_ATTEMPTS) {
         lockoutStartedAt = now;
         lockoutActive = true;
-        startBuzzer(5, 500, 100, now);
-      } else {
-        startBuzzer(5, 150, 150, now);
+        Serial.println("[MA GIONG NOI] Khoa tam 30 giay.");
       }
-      break;
+      return DoorResult::Ok;
   }
+  return DoorResult::Busy;
+}
+
+void handleServerEvent(const ServerEvent &event, uint32_t now) {
+  const DoorResult result = applyServerEvent(event, now);
+  if (!event.commandId) return;
+  publishDoorSnapshot();
+  const DoorReply reply = {event.commandId, result};
+  if (xQueueSend(doorReplies, &reply, 0) != pdTRUE) Serial.println("[WS] Hang doi phan hoi day.");
 }
 
 bool initCamera() {
@@ -330,21 +413,29 @@ bool initCamera() {
   cfg.ledc_timer = LEDC_TIMER_0;
   cfg.ledc_channel = LEDC_CHANNEL_0;
   cfg.pixel_format = PIXFORMAT_JPEG;
-  cfg.frame_size = FRAMESIZE_QVGA;
-  cfg.jpeg_quality = 12;
-  cfg.fb_count = psramFound() ? 2 : 1;
-  cfg.grab_mode = psramFound() ? CAMERA_GRAB_LATEST : CAMERA_GRAB_WHEN_EMPTY;
-  cfg.fb_location = psramFound() ? CAMERA_FB_IN_PSRAM : CAMERA_FB_IN_DRAM;
+  const bool hasPsram = psramFound();
+  cfg.frame_size = hasPsram ? FRAMESIZE_VGA : FRAMESIZE_QVGA;
+  cfg.jpeg_quality = hasPsram ? 10 : 12;
+  cfg.fb_count = hasPsram ? 2 : 1;
+  cfg.grab_mode = hasPsram ? CAMERA_GRAB_LATEST : CAMERA_GRAB_WHEN_EMPTY;
+  cfg.fb_location = hasPsram ? CAMERA_FB_IN_PSRAM : CAMERA_FB_IN_DRAM;
 
   const esp_err_t error = esp_camera_init(&cfg);
-  if (error != ESP_OK) Serial.printf("[CAM] Khoi tao that bai: 0x%x\n", error);
+  if (error != ESP_OK) {
+    Serial.printf("[CAM] Khoi tao that bai: 0x%x\n", error);
+  } else {
+    Serial.println(hasPsram ? "[CAM] VGA 640x480 JPEG" : "[CAM] QVGA 320x240 JPEG (khong co PSRAM)");
+  }
   return error == ESP_OK;
 }
 
 void onSocketEvent(WStype_t type, uint8_t *payload, size_t length) {
   if (type == WStype_CONNECTED || type == WStype_DISCONNECTED) {
     socketOnline = type == WStype_CONNECTED;
-    if (!socketOnline) xQueueReset(modeButtonRequests);
+    if (!socketOnline) {
+      xQueueReset(modeButtonRequests);
+      xQueueReset(doorReplies);
+    }
     Serial.println(socketOnline ? "[WS] Da ket noi SmartDoor." : "[WS] Mat ket noi.");
     return;
   }
@@ -353,6 +444,7 @@ void onSocketEvent(WStype_t type, uint8_t *payload, size_t length) {
   if (deserializeJson(message, payload, length)) return;
   const String name = message["event"] | "";
   ServerEvent event = {};
+  event.commandId = message["command_id"] | uint32_t{0};
 
   if (name == "DOOR_COMMAND") {
     const String action = message["action"] | "";
@@ -366,8 +458,6 @@ void onSocketEvent(WStype_t type, uint8_t *payload, size_t length) {
       } else {
         event.type = DoorEvent::Unlock;
       }
-      const float seconds = message["duration_sec"] | 10.0f;
-      event.unlockWindowMs = static_cast<uint32_t>(constrain(seconds, 1.0f, 30.0f) * 1000);
     } else if (action == "LOCK") {
       // A timer for an unopened door runs locally. A manual lock still uses MC-38.
       const String reason = message["reason"] | "";
@@ -387,7 +477,13 @@ void onSocketEvent(WStype_t type, uint8_t *payload, size_t length) {
     return;
   }
 
-  if (xQueueSend(commands, &event, 0) != pdTRUE) Serial.println("[WS] Hang doi day.");
+  if (xQueueSend(commands, &event, 0) != pdTRUE) {
+    Serial.println("[WS] Hang doi day.");
+    if (event.commandId) {
+      const DoorReply reply = {event.commandId, DoorResult::Busy};
+      xQueueSend(doorReplies, &reply, 0);
+    }
+  }
 }
 
 bool discoverSmartDoor(ServerEndpoint &endpoint) {
@@ -437,6 +533,37 @@ bool discoverSmartDoor(ServerEndpoint &endpoint) {
   return false;
 }
 
+const char *doorResultName(DoorResult result) {
+  switch (result) {
+    case DoorResult::Ok: return "ok";
+    case DoorResult::Lockout: return "lockout";
+    case DoorResult::DoorOpen: return "door_open";
+    case DoorResult::AlreadyUnlocked: return "already_unlocked";
+    case DoorResult::ServoUnavailable: return "servo_unavailable";
+    case DoorResult::Busy: return "busy";
+  }
+  return "busy";
+}
+
+void sendDoorStatus(const DoorSnapshot &snapshot, uint32_t now, const DoorReply *reply = nullptr) {
+  JsonDocument message;
+  message["event"] = reply ? "DOOR_COMMAND_RESULT" : "TELEMETRY";
+  message["door"] = snapshot.closed ? "closed" : "open";
+  if (snapshot.servoReady) message["locked"] = !snapshot.unlocked;
+  else message["locked"] = nullptr;
+  const uint32_t lockoutElapsed = now - snapshot.lockoutStartedAt;
+  message["lockout_remaining_ms"] = snapshot.lockout && lockoutElapsed < LOCKOUT_MS
+    ? LOCKOUT_MS - lockoutElapsed : 0;
+  message["rssi"] = WiFi.RSSI();
+  if (reply) {
+    message["command_id"] = reply->commandId;
+    message["result"] = doorResultName(reply->result);
+  }
+  String body;
+  serializeJson(message, body);
+  socket.sendTXT(body);
+}
+
 void runNetwork(void *) {
   const bool cameraReady = initCamera();
   WiFi.mode(WIFI_STA);
@@ -451,6 +578,8 @@ void runNetwork(void *) {
   uint32_t lastFrameAt = 0;
   uint32_t lastWifiRetryAt = millis();
   uint32_t lastHeartbeatAt = millis() - HEARTBEAT_MS;
+  DoorSnapshot lastSnapshot = {};
+  bool reportedDoor = false;
 
   for (;;) {
     const uint32_t currentIp = WiFi.status() == WL_CONNECTED ? uint32_t(WiFi.localIP()) : 0;
@@ -480,7 +609,7 @@ void runNetwork(void *) {
         if (discoverSmartDoor(found)) {
           const IPAddress address(found.ipv4);
           xQueueOverwrite(serverEndpoint, &found);
-          socket.begin(address, found.port, "/ws/esp32");
+          socket.begin(address, found.port, "/ws/esp32?door_state=1");
           socket.enableHeartbeat(15000, 3000, 2);
           haveEndpoint = true;
           lastSocketOkAt = millis();
@@ -500,6 +629,7 @@ void runNetwork(void *) {
       Serial.println("[LAN] Mat ket noi SmartDoor. Dang tim lai...");
     }
 
+    if (!socketOnline) reportedDoor = false;
     if (socketOnline) {
       lastSocketOkAt = millis();
       uint8_t tap;
@@ -510,15 +640,21 @@ void runNetwork(void *) {
       }
 
       const uint32_t now = millis();
-      if (now - lastHeartbeatAt >= HEARTBEAT_MS) {
+      DoorReply reply;
+      while (xQueueReceive(doorReplies, &reply, 0) == pdTRUE) {
+        DoorSnapshot snapshot;
+        if (xQueuePeek(doorSnapshots, &snapshot, 0) == pdTRUE) sendDoorStatus(snapshot, millis(), &reply);
+      }
+
+      DoorSnapshot snapshot;
+      if (xQueuePeek(doorSnapshots, &snapshot, 0) == pdTRUE &&
+          (!reportedDoor || now - lastHeartbeatAt >= HEARTBEAT_MS ||
+           snapshot.closed != lastSnapshot.closed || snapshot.unlocked != lastSnapshot.unlocked ||
+           snapshot.lockout != lastSnapshot.lockout || snapshot.servoReady != lastSnapshot.servoReady)) {
+        sendDoorStatus(snapshot, millis());
+        lastSnapshot = snapshot;
+        reportedDoor = true;
         lastHeartbeatAt = now;
-        JsonDocument message;
-        message["event"] = "TELEMETRY";
-        message["door"] = digitalRead(MC38_PIN) == LOW ? "closed" : "open";
-        message["rssi"] = WiFi.RSSI();
-        String body;
-        serializeJson(message, body);
-        socket.sendTXT(body);
       }
 
       if (cameraReady && now - lastFrameAt >= FRAME_INTERVAL_MS) {
@@ -584,9 +720,25 @@ void captureAndSend(I2SClass &mic, int16_t *pcm, const ServerEndpoint &endpoint)
 }
 
 void playMessage(Sound sound) {
-  const bool correct = sound == Sound::Correct;
-  AudioFileSourcePROGMEM file(correct ? mp3_data : mp3_data_wrong,
-                              correct ? sizeof(mp3_data) : sizeof(mp3_data_wrong));
+  const unsigned char *data;
+  size_t length;
+  switch (sound) {
+    case Sound::Correct:
+      data = mp3_data;
+      length = sizeof(mp3_data);
+      break;
+    case Sound::VoiceCorrect:
+      data = mp3_data_voice_correct;
+      length = sizeof(mp3_data_voice_correct);
+      break;
+    case Sound::Wrong:
+      data = mp3_data_wrong;
+      length = sizeof(mp3_data_wrong);
+      break;
+    default:
+      return;
+  }
+  AudioFileSourcePROGMEM file(data, length);
   AudioOutputI2S output;
   output.SetPinout(AMP_BCLK, AMP_WS, AMP_DATA);
   output.SetGain(1.5);
@@ -620,7 +772,7 @@ void runAudio(void *) {
   for (;;) {
     Sound sound;
     if (xQueueReceive(sounds, &sound, pdMS_TO_TICKS(30)) == pdTRUE) playMessage(sound);
-    if (!micReady || !socketOnline || millis() - lastPollAt < 700) continue;
+    if (!micReady || !socketOnline || lockoutActive || millis() - lastPollAt < 700) continue;
     lastPollAt = millis();
     ServerEndpoint endpoint;
     if (xQueuePeek(serverEndpoint, &endpoint, 0) == pdTRUE && pollMicCapture(endpoint)) {
@@ -649,11 +801,14 @@ void setup() {
   commands = xQueueCreate(12, sizeof(ServerEvent));
   modeButtonRequests = xQueueCreate(1, sizeof(uint8_t));
   serverEndpoint = xQueueCreate(1, sizeof(ServerEndpoint));
-  sounds = xQueueCreate(1, sizeof(Sound));
-  if (!commands || !modeButtonRequests || !serverEndpoint || !sounds) {
+  sounds = xQueueCreate(8, sizeof(Sound));
+  doorSnapshots = xQueueCreate(1, sizeof(DoorSnapshot));
+  doorReplies = xQueueCreate(12, sizeof(DoorReply));
+  if (!commands || !modeButtonRequests || !serverEndpoint || !sounds || !doorSnapshots || !doorReplies) {
     Serial.println("[SETUP] Thieu bo nho cho mang/am thanh.");
     return;
   }
+  publishDoorSnapshot();
   if (xTaskCreate(runNetwork, "smartdoor-net", 8192, nullptr, 2, nullptr) != pdPASS ||
       xTaskCreate(runAudio, "smartdoor-audio", 12288, nullptr, 1, nullptr) != pdPASS) {
     Serial.println("[SETUP] Khong khoi dong duoc tac vu mang hoac am thanh.");
@@ -671,17 +826,14 @@ void loop() {
   }
   if (insideButton.update(now) && insideButton.active()) {
     if (!doorUnlocked) {
-      unlockDoor(now, 0);
-      if (doorUnlocked) startBuzzer(1, 80, 0, now);
-    } else if (doorContact.active()) {
-      lockDoor(now);
-    } else {
-      startBuzzer(2, 200, 150, now);
+      if (unlockDoor(now)) startBuzzer(1, 80, 0, now);
+    } else if (lockDoor(now) == DoorResult::DoorOpen) {
+      warnDoorOpen(now);
     }
   }
 
   if (voiceButton.update(now) && voiceButton.active()) {
-    if (socketOnline && modeButtonRequests) {
+    if (!lockoutActive && socketOnline && modeButtonRequests) {
       const uint8_t tap = 1;
       xQueueOverwrite(modeButtonRequests, &tap);
     } else {
@@ -693,6 +845,7 @@ void loop() {
     while (xQueueReceive(commands, &event, 0) == pdTRUE) handleServerEvent(event, now);
   }
   if (personPresent && now - lastPresenceAt >= PRESENCE_TIMEOUT_MS) personPresent = false;
+  if (doorSnapshots) publishDoorSnapshot();
   digitalWrite(LED_PIN, (doorUnlocked || personPresent || (buzzer.pulses > 1 && buzzer.sounding)) ? HIGH : LOW);
   delay(5);
 }

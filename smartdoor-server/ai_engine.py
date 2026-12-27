@@ -40,12 +40,17 @@ class AIEngine:
 
     def reload(self):
         with self.lock:
+            antispoof_path = config.MODEL3_PATH
+            if not antispoof_path.is_file() and config.MODEL3_LEGACY_PATH.is_file():
+                antispoof_path = config.MODEL3_LEGACY_PATH
             self.sessions = {
                 "face": self._session("Model 1", config.MODEL1_PATH, True),
                 "recognition": self._session("Model 2", config.MODEL2_PATH, True),
-                "antispoof": self._session("Model 3", config.MODEL3_PATH),
+                "antispoof": self._session("Model 3", antispoof_path, required=True),
             }
             self.antispoof_enabled = self.sessions["antispoof"] is not None
+            if self.antispoof_enabled:
+                self.status["Model 3"] = f"Sẵn sàng · {antispoof_path.name}"
             self.face_db = self._load_db(config.FACE_DB_PATH)
             self.speech_model = None
             if not os.path.exists(config.MODEL4_PATH):
@@ -178,28 +183,46 @@ class AIEngine:
         h,w=frame.shape[:2]; x1,y1,x2,y2=[int(v) for v in box]
         mx,my=max(1,(x2-x1)//10),max(1,(y2-y1)//10)
         crop=frame[max(0,y1-my):min(h,y2+my),max(0,x1-mx):min(w,x2+mx)]
-        if crop.size==0: return {"user":None,"face_score":0,"spoof_score":None,"real":True}
-        spoof=None; real=True
-        if self.antispoof_enabled:
-            sess=self.sessions["antispoof"]
+        if crop.size == 0:
+            return {"user": None, "face_score": None, "spoof_score": None, "real": False}
+        spoof = None
+        sess = self.sessions.get("antispoof")
+        if sess is not None:
             try:
-                z=sess.run(None,{sess.get_inputs()[0].name:self._blob(crop,(224,224),[.485,.456,.406],[.229,.224,.225])})[0].reshape(-1)
-                spoof=float(z[1]); real=spoof>=config.ANTISPOOF_THRESHOLD
-            except Exception: real=False
-        emb=self._embedding("recognition",crop,(112,112),[.5,.5,.5],[.5,.5,.5])
-        user,score=self._match(emb,self.face_db)
-        return {"user":user if score>=config.FACE_THRESHOLD else None,"face_score":score,"spoof_score":spoof,"real":real}
+                # Model 3 expects 224x224 RGB with the normalization in model3_meta.json.
+                blob = self._blob(crop, (224, 224), [.485, .456, .406], [.229, .224, .225])
+                output_name = sess.get_outputs()[0].name
+                scores = sess.run([output_name], {sess.get_inputs()[0].name: blob})[0].reshape(-1)
+                if output_name == "prob_real" and scores.size == 1:
+                    probability = float(scores[0])
+                elif output_name == "probs" and scores.size == 2:
+                    probability = float(scores[1])
+                else:
+                    raise ValueError("Đầu ra Model 3 không hợp lệ")
+                if 0.0 <= probability <= 1.0:
+                    spoof = probability
+            except Exception:
+                spoof = None
+
+        if spoof is None or spoof < config.ANTISPOOF_THRESHOLD:
+            return {"user": None, "face_score": None, "spoof_score": spoof, "real": False}
+
+        embedding = self._embedding("recognition", crop, (112, 112), [.5, .5, .5], [.5, .5, .5])
+        user, score = self._match(embedding, self.face_db)
+        return {"user": user if score >= config.FACE_THRESHOLD else None,
+                "face_score": score, "spoof_score": spoof, "real": True}
 
     def enroll_face(self,user_id,image):
         total,_=self.enroll_face_batch(user_id,[image])
         return total
 
-    def enroll_face_batch(self,user_id,images):
+    def enroll_face_batch(self,user_id,images,*,min_samples=1):
         embeddings=[]
         for image in images:
             emb=self._embedding("recognition",image,(112,112),[.5]*3,[.5]*3)
-            if emb is not None: embeddings.append(emb)
-        if not embeddings: raise RuntimeError("Không trích được embedding khuôn mặt")
+            if emb is not None and np.isfinite(emb).all() and np.any(emb): embeddings.append(emb)
+        if len(embeddings) < min_samples:
+            raise RuntimeError("Không trích được đủ mẫu khuôn mặt. Hãy quay lại khi camera có hình rõ.")
         new=np.stack(embeddings).astype(np.float32)
         with self.lock:
             previous=self.face_db.get(user_id)
@@ -212,9 +235,9 @@ class AIEngine:
                 if old.shape[1]!=new.shape[1]:
                     raise RuntimeError(f"Embedding cũ của {user_id} có chiều {old.shape[1]}, model trả {new.shape[1]}")
                 updated=np.concatenate((old,new),axis=0)
-            self.face_db[user_id]=updated
             os.makedirs(os.path.dirname(config.FACE_DB_PATH),exist_ok=True)
             temp_path=str(config.FACE_DB_PATH)+".tmp.npy"
-            np.save(temp_path,self.face_db,allow_pickle=True)
+            np.save(temp_path,{**self.face_db,user_id:updated},allow_pickle=True)
             os.replace(temp_path,config.FACE_DB_PATH)
+            self.face_db[user_id]=updated
             return int(updated.shape[0]),int(new.shape[0])

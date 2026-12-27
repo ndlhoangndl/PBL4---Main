@@ -1,40 +1,617 @@
 const $=s=>document.querySelector(s), api=async(url,opt={})=>{const r=await fetch(url,{...opt,headers:{...(opt.body instanceof FormData?{}:{'Content-Type':'application/json'}),...(opt.headers||{})}});let x=await r.json().catch(()=>({}));if(!r.ok)throw Error(x.detail||'Yêu cầu thất bại');return x};let socket,recorder,mediaStream,toastTimer,faceVideoCapture=null,lastLiveFrameAt=0,lastLiveKnownUser=null;
 function toast(s){const e=$('#toast');e.textContent=s;e.classList.add('show');clearTimeout(toastTimer);toastTimer=setTimeout(()=>e.classList.remove('show'),2800)}
-function connect(){socket=new WebSocket(`${location.protocol==='https:'?'wss':'ws'}://${location.host}/ws`);socket.onmessage=e=>{let m=JSON.parse(e.data);if(m.type==='frame')draw(m);if(m.type==='status')renderModels(m.models);if(m.type==='event')addEvent(m,true);if(m.type==='lock')setLock(m.locked);if(m.type==='mode'){renderMode(m.mode,m.code,m.seconds,m.mic_state);toast(m.source==='hardware'?'Chế độ được đổi bằng nút phần cứng':'Đã đổi chế độ xác thực')}if(m.type==='voice_expired'){renderMode('VOICE_CODE',null,0);toast('Mã đọc đã hết hạn; hãy tạo mã mới.')}if(m.type==='mic_capture')renderMicCapture(m);if(m.type==='voice_result'){toast(m.message);if(m.ok)renderMode('VOICE_CODE',null,0);else renderMicCapture({phase:'error',message:m.message})}if(m.type==='telemetry')renderTelemetry(m.telemetry);if(m.type==='esp32')setEsp(m.online);if(m.type==='camera_source'){ $('#cameraSource').value=m.source; if(m.url)$('#camUrl').value=m.url }if(m.type==='notice')toast(m.message)};socket.onclose=()=>setTimeout(connect,2000)}
-function draw(m){lastLiveFrameAt=Date.now();lastLiveKnownUser=(m.boxes||[]).find(x=>x.user)?.user||null;if(faceVideoCapture&&lastLiveFrameAt-faceVideoCapture.lastAt>=330&&faceVideoCapture.frames.length<30){faceVideoCapture.frames.push(m.image.split(',').pop());faceVideoCapture.lastAt=lastLiveFrameAt;$('#faceVideoProgress').textContent=`Đang lấy khung hình… ${faceVideoCapture.frames.length}/30`}const img=$('#video');img.src=m.image;$('#videoEmpty').classList.add('hidden');$('#fps').textContent=`${m.fps} FPS`;let c=$('#overlay'),r=img.getBoundingClientRect(),d=devicePixelRatio||1;c.width=r.width*d;c.height=r.height*d;let g=c.getContext('2d');g.scale(d,d);let iw=img.naturalWidth,ih=img.naturalHeight;if(!iw||!ih)return;let scale=Math.min(r.width/iw,r.height/ih),ox=(r.width-iw*scale)/2,oy=(r.height-ih*scale)/2;g.font='12px DM Mono';for(let b of m.boxes||[]){let [x1,y1,x2,y2]=b.box.map(v=>v*scale),color=b.kind==='known'?'#43e1d1':b.kind==='spoof'?'#ff6476':'#f4c85a';g.strokeStyle=color;g.lineWidth=2;g.strokeRect(ox+x1,oy+y1,x2-x1,y2-y1);let label=`${b.kind==='known'?(b.user||'Người nhà'):b.kind==='spoof'?'Giả mạo':'Người lạ'} · Khớp ${(b.face_score||0).toFixed(2)}`;g.fillStyle=color;let tw=g.measureText(label).width;g.fillRect(ox+x1,Math.max(0,oy+y1-21),tw+12,20);g.fillStyle='#07111b';g.fillText(label,ox+x1+6,Math.max(14,oy+y1-7))}renderTelemetry(m.telemetry)}
+function connect(){socket=new WebSocket(`${location.protocol==='https:'?'wss':'ws'}://${location.host}/ws`);socket.onmessage=e=>{let m=JSON.parse(e.data);if(m.type==='frame')draw(m);if(m.type==='status'){renderModels(m.models);renderDoorStatus(m);if(m.telemetry)renderTelemetry(m.telemetry)}if(m.type==='event')addEvent(m,true);if(m.type==='lock')setLock(m.locked);if(m.type==='mode'){renderMode(m.mode,m.code,m.seconds,m.mic_state);toast(m.source==='hardware'?'Chế độ được đổi bằng nút phần cứng':'Đã đổi chế độ xác thực')}if(m.type==='voice_expired'){renderMode('VOICE_CODE',null,0);toast('Mã đọc đã hết hạn; hãy tạo mã mới.')}if(m.type==='mic_capture')renderMicCapture(m);if(m.type==='voice_result'){toast(m.message);if(m.ok)renderMode('VOICE_CODE',null,0);else renderMicCapture({phase:'error',message:m.message})}if(m.type==='telemetry'){renderTelemetry(m.telemetry);renderDoorStatus(m)}if(m.type==='esp32')setEsp(m.online);if(m.type==='camera_source'){ $('#cameraSource').value=m.source; if(m.url)$('#camUrl').value=m.url }if(m.type==='notice')toast(m.message)};socket.onclose=()=>setTimeout(connect,2000)}
+const FACE_VIDEO_RECORD_MS = 10000;
+const faceCaptureSteps = Array.from(document.querySelectorAll('#faceCaptureSteps span'));
+const faceCaptureGuidance = [
+  { pose: 'front', end: 4000, text: 'Nhìn thẳng vào camera và giữ yên.' },
+  { pose: 'left', end: 7000, text: 'Xoay nhẹ sang trái rồi giữ yên.' },
+  { pose: 'right', end: FACE_VIDEO_RECORD_MS, text: 'Xoay nhẹ sang phải rồi giữ yên.' },
+];
+let facePreviewTimeout;
+const enrollmentForm = $('#enrollForm');
+const enrollmentMemberSelect = $('#enrollMember');
+let enrollmentMembers = new Map();
+let memberListRequest = 0;
+let facePhotoUploading = false;
+
+function isAppendingFace() {
+  return enrollmentForm.elements.enrollment_mode.value === 'append';
+}
+
+function syncEnrollmentControls() {
+  const append = isAppendingFace();
+  const busy = Boolean(faceVideoCapture || facePhotoUploading);
+  const hasTarget = enrollmentMembers.has(enrollmentMemberSelect.value);
+  $('#enrollExistingFields').classList.toggle('hidden', !append);
+  const newFields = $('#enrollNewFields');
+  newFields.classList.toggle('hidden', append);
+  newFields.disabled = append || busy;
+  enrollmentMemberSelect.disabled = !append || busy || enrollmentMembers.size === 0;
+  for (const input of enrollmentForm.elements.enrollment_mode) input.disabled = busy;
+  enrollmentForm.elements.image.disabled = busy;
+  $('#cameraSource').disabled = Boolean(faceVideoCapture);
+  const record = $('#currentFaceSample');
+  record.disabled = busy || (append && !hasTarget);
+  record.textContent = append ? 'Quay 10 giây để bổ sung' : 'Bắt đầu quét';
+  $('#cancelFaceVideo').textContent = append ? 'Hủy quay' : 'Hủy quét';
+  $('#facePreview').classList.toggle('guided-scan', !append);
+  $('#faceCaptureMeter').setAttribute('aria-label', append ? 'Thời gian đã quay' : 'Tiến độ lấy mẫu khuôn mặt');
+  const upload = $('#submitEnrollmentPhoto');
+  upload.disabled = record.disabled;
+  upload.textContent = append ? 'Bổ sung từ ảnh tải lên' : 'Đăng ký từ ảnh tải lên';
+  $('#members').querySelectorAll('button').forEach(button => { button.disabled = busy; });
+}
+
+function showEnrollmentStatus(message, result = '') {
+  const progress = $('#faceVideoProgress');
+  progress.textContent = message;
+  progress.dataset.result = result;
+}
+
+function resetEnrollmentStatus() {
+  $('#faceCaptureMeter').max = isAppendingFace() ? FACE_VIDEO_RECORD_MS / 1000 : 1;
+  $('#faceCaptureMeter').value = 0;
+  $('#facePreview').style.removeProperty('--scan-progress');
+  faceCaptureSteps.forEach(item => item.removeAttribute('data-complete'));
+  showEnrollmentStatus(isAppendingFace()
+    ? 'Để một người trong khung. Canh mặt vào hình bầu dục và chiếu sáng đều từ phía trước.'
+    : 'Đưa mặt vào vòng quét. Mỗi góc sẽ được tự động xác nhận khi đủ mẫu rõ.');
+}
+
+function enrollmentTarget() {
+  if (isAppendingFace()) {
+    const member = enrollmentMembers.get(enrollmentMemberSelect.value);
+    if (!member) throw Error('Chọn thành viên cần bổ sung.');
+    return { user_id: member.user_id, display_name: member.display_name, allow_same_user: true };
+  }
+  const userId = enrollmentForm.elements.user_id.value.trim();
+  if (!userId) throw Error('Nhập mã thành viên.');
+  if (enrollmentMembers.has(userId)) {
+    throw Error('Mã này đã có. Chọn “Bổ sung khuôn mặt” để thêm mẫu cho thành viên.');
+  }
+  return { user_id: userId, display_name: enrollmentForm.elements.display_name.value.trim(), allow_same_user: false };
+}
+
+function updateFacePreview(image) {
+  const preview = $('#facePreviewImage');
+  clearTimeout(facePreviewTimeout);
+  if (image) {
+    preview.src = image;
+    preview.classList.remove('hidden');
+    $('#facePreviewEmpty').classList.add('hidden');
+    facePreviewTimeout = setTimeout(() => updateFacePreview(null), 3000);
+  } else {
+    preview.classList.add('hidden');
+    $('#facePreviewEmpty').classList.remove('hidden');
+  }
+}
+
+$('#facePreviewImage').onload = ({ currentTarget: image }) => {
+  if (!image.naturalHeight) return;
+  const aspect = `${image.naturalWidth} / ${image.naturalHeight}`;
+  const style = $('#facePreview').style;
+  if (style.getPropertyValue('--enroll-camera-aspect') !== aspect) {
+    style.setProperty('--enroll-camera-aspect', aspect);
+  }
+};
+
+function draw(m) {
+  const boxes = faceVideoCapture ? [] : m.boxes || [];
+  lastLiveFrameAt = Date.now();
+  lastLiveKnownUser = boxes.find(box => box.user)?.user || null;
+
+  const img = $('#video');
+  img.src = m.image;
+  if (!$('#tab-enroll').classList.contains('hidden')) updateFacePreview(m.image);
+  $('#videoEmpty').classList.add('hidden');
+  $('#fps').textContent = `${m.fps} FPS`;
+  const canvas = $('#overlay');
+  const rect = img.getBoundingClientRect();
+  const pixelRatio = devicePixelRatio || 1;
+  canvas.width = rect.width * pixelRatio;
+  canvas.height = rect.height * pixelRatio;
+  if (!img.naturalWidth || !img.naturalHeight) return;
+
+  const ctx = canvas.getContext('2d');
+  ctx.scale(pixelRatio, pixelRatio);
+  ctx.font = '12px DM Mono';
+  const scale = Math.min(rect.width / img.naturalWidth, rect.height / img.naturalHeight);
+  const offsetX = (rect.width - img.naturalWidth * scale) / 2;
+  const offsetY = (rect.height - img.naturalHeight * scale) / 2;
+  const colors = { known: '#43e1d1', spoof: '#ff6476', unknown: '#f4c85a' };
+  function drawLabel(text, color, x, y) {
+    const width = ctx.measureText(text).width + 12;
+    const left = Math.max(0, Math.min(x, rect.width - width));
+    const top = Math.max(0, y);
+    ctx.fillStyle = color;
+    ctx.fillRect(left, top, width, 20);
+    ctx.fillStyle = '#07111b';
+    ctx.fillText(text, left + 6, top + 14);
+  }
+
+  if (m.face_mode && !faceVideoCapture && !boxes.length) {
+    drawLabel('Chưa nhận diện được', colors.unknown, offsetX + 8, offsetY + 8);
+  }
+  for (const face of boxes) {
+    const [x1, y1, x2, y2] = face.box.map(value => value * scale);
+    const label = face.kind === 'known'
+      ? `${face.label || face.user} · Khớp ${(face.face_score || 0).toFixed(2)}`
+      : face.label || 'Chưa nhận diện được';
+    const color = colors[face.kind] || colors.unknown;
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 2;
+    ctx.strokeRect(offsetX + x1, offsetY + y1, x2 - x1, y2 - y1);
+    drawLabel(label, color, offsetX + x1, offsetY + y1 - 21);
+  }
+  renderTelemetry(m.telemetry);
+}
 function renderModels(models={}){const names={'Model 1':'Phát hiện khuôn mặt','Model 2':'Nhận diện thành viên','Model 3':'Chống giả mạo','Model 4':'Nhận dạng giọng nói'};$('#models').innerHTML=Object.entries(models).map(([n,s])=>`<span class="model-badge ${s.includes('Bypass')||s.includes('Thiếu')||s.includes('Lỗi')?'bypass':''}"><i></i>${names[n]||n}: ${s.replace(/^Whisper · /,'')}</span>`).join('')}
-function renderMode(mode,code=null,seconds=0,micState){if(!mode)return;$('#mode').value=mode;const voice=mode==='VOICE_CODE',panel=$('#voiceChallengePanel'),record=$('#recordVoice'),espRecord=$('#recordEspVoice'),codeNode=$('#voiceCode'),countdown=$('#voiceCountdown');panel.classList.toggle('hidden',!voice);panel.classList.toggle('expired',voice&&!code);record.disabled=!voice||!code;espRecord.disabled=!voice||!code;codeNode.textContent=code||'------';countdown.textContent=code?`Mã còn hiệu lực ${seconds??0} giây` :'Mã hết hạn · nhấn Tạo mã mới để tiếp tục';
-espRecord.textContent='🎙 Dùng micro cửa';
-if(micState)renderMicCapture({phase:micState});
+let voicePhase = null;
+let creatingVoiceCode = false;
+const busyVoicePhases = new Set(['preparing', 'recording', 'checking']);
+
+function updateVoiceCodeButton() {
+  $('#newVoiceCode').disabled = creatingVoiceCode || busyVoicePhases.has(voicePhase) ||
+    doorLockoutUntil > performance.now();
 }
-function renderMicCapture({phase,seconds,message}){
-  if($('#mode').value!=='VOICE_CODE'||!/^\d{6}$/.test($('#voiceCode').textContent))return;
-  const button=$('#recordEspVoice'), laptop=$('#recordVoice'), countdown=$('#voiceCountdown');
-  const states={
-    preparing:'Micro cửa sắp thu. Hãy chuẩn bị đọc mã.',
-    recording:'Đang thu '+(seconds??7)+' giây · đọc lần lượt 6 chữ số ngay.',
-    checking:'Đang kiểm tra mã đã đọc…',
-    model_missing:'Model Whisper chưa sẵn sàng.',
-    error:message||'Không thu được âm thanh từ micro cửa.'
+
+function renderMode(mode, code = null, seconds = 0, micState = null) {
+  if (!mode) return;
+  $('#mode').value = mode;
+  const voice = mode === 'VOICE_CODE';
+  const panel = $('#voiceChallengePanel');
+  const codeNode = $('#voiceCode');
+  panel.classList.toggle('hidden', !voice);
+  panel.classList.toggle('expired', voice && !code);
+
+  if (code && code === codeNode.textContent && micState === 'preparing' &&
+      (voicePhase === 'recording' || voicePhase === 'checking')) return;
+
+  codeNode.textContent = code || '------';
+  voicePhase = null;
+  $('#voiceCountdown').textContent = code ? `Mã còn hiệu lực ${seconds} giây` : 'Nhấn Tạo mã mới để bắt đầu.';
+  if (micState) renderMicCapture({phase: micState});
+  else updateVoiceCodeButton();
+}
+
+function renderMicCapture({phase, seconds, message}) {
+  if ($('#mode').value !== 'VOICE_CODE') return;
+  if (phase !== 'error' && !/^\d{6}$/.test($('#voiceCode').textContent)) return;
+  const labels = {
+    preparing: 'Micro cửa đang chuẩn bị. Chờ báo đang thu rồi đọc.',
+    recording: `Micro cửa đang thu ${seconds ?? 7} giây. Đọc mã ngay.`,
+    checking: 'Đang kiểm tra mã đã đọc…',
+    model_missing: 'Model Whisper chưa sẵn sàng.',
+    error: message || 'Không thu được âm thanh từ micro cửa.',
   };
-  if(!states[phase])return;
-  const busy=['preparing','recording','checking'].includes(phase);
-  button.disabled=busy;
-  laptop.disabled=busy;
-  button.textContent='🎙 Dùng micro cửa';
-  countdown.textContent=states[phase];
+  if (!(phase in labels)) return;
+  voicePhase = phase;
+  $('#voiceCountdown').textContent = labels[phase];
+  updateVoiceCodeButton();
 }
-function setLock(locked){$('#lockLabel').textContent=locked?'ĐANG KHÓA':'ĐÃ MỞ KHÓA';$('#lockIcon').className='lock-icon '+(locked?'locked':'open');$('#lockIcon').innerHTML=`<i data-lucide="${locked?'lock-keyhole':'lock-keyhole-open'}"></i>`;if(window.lucide)lucide.createIcons();$('#unlockProgress').style.width=locked?'0':'100%'}function setEsp(on){$('#espDot').className='dot '+(on?'online':'offline');$('#espStatus').textContent=on?'Thiết bị cửa đang kết nối':'Thiết bị cửa ngoại tuyến'}function renderTelemetry(t={}){const states={open:'Đang mở',OPEN:'Đang mở',closed:'Đang đóng',CLOSED:'Đang đóng',unknown:'Chưa có dữ liệu'};$('#telemetry').textContent=`Trạng thái cửa: ${states[t.door]||t.door||'Chưa có dữ liệu'}`}
-function addEvent(e,prepend=false){let n=$('#events'),tag=e.result?.includes('giả')?'bad':e.result?.includes('Từ chối')?'warn':'';let row=document.createElement('div');row.className='event';let img=e.image_path?`/static/${e.image_path}`:'';row.innerHTML=`<img src="${img}" alt=""><div><b>${e.user||'Hệ thống'}</b><small>${e.result||'Sự kiện'} · ${new Date(e.timestamp||Date.now()).toLocaleTimeString('vi-VN')}</small></div><span class="tag ${tag}">${e.result||'Sự kiện'}</span>`;prepend?n.prepend(row):n.append(row);$('#eventCount').textContent=`${n.children.length} sự kiện`}
-async function loadData(){try{let s=await api('/api/status');renderModels(s.models);setLock(s.locked);$('#cameraSource').value=s.camera_source;renderMode(s.mode,s.voice_challenge?.code,s.voice_challenge?.seconds);if(s.mode==='VOICE_CODE'&&!s.voice_challenge){api('/api/mode',{method:'POST',body:JSON.stringify({mode:'VOICE_CODE'})}).then(x=>renderMode(x.mode,x.code,x.seconds)).catch(e=>toast(e.message))}$('#camUrl').value=s.camera_url;let t=s.thresholds;for(const [id,key] of [['faceThreshold','face_threshold'],['spoofThreshold','spoof_threshold'],['unlockDuration','unlock_duration']]){if(t[key]!=null)$('#'+id).value=t[key];updateOutput($('#'+id))}setEsp(s.telemetry.online);renderTelemetry(s.telemetry);let ev=await api('/api/events');ev.reverse().forEach(x=>addEvent(x,true));loadMembers()}catch(e){toast(e.message)}}async function loadMembers(){let ms=await api('/api/members');$('#members').innerHTML=ms.map(m=>`<div class="member"><span>${m.display_name} <small>${m.user_id}</small></span><button data-del="${m.user_id}">Xóa</button></div>`).join('')||'<small class="hint">Chưa có thành viên</small>'}
-document.querySelectorAll('.tab').forEach(b=>b.onclick=()=>{document.querySelectorAll('.tab').forEach(x=>x.classList.toggle('active',x===b));document.querySelectorAll('.tab-content').forEach(x=>x.classList.add('hidden'));$('#tab-'+b.dataset.tab).classList.remove('hidden')});
-$('#reloadModels').onclick=async()=>{try{let x=await api('/api/models/reload',{method:'POST'});renderModels(x.models);toast('Đã cập nhật trạng thái hệ thống')}catch(e){toast(e.message)}};$('#cameraSource').onchange=async e=>{try{await api('/api/camera',{method:'POST',body:JSON.stringify({source:e.target.value,url:$('#camUrl').value})});toast('Đã đổi nguồn camera')}catch(x){toast(x.message)}};$('#camUrl').onchange=()=>$('#cameraSource').dispatchEvent(new Event('change'));$('#mode').onchange=async e=>{const selected=e.target.value;try{const result=await api('/api/mode',{method:'POST',body:JSON.stringify({mode:selected})});renderMode(result.mode,result.code,result.seconds)}catch(x){e.target.value=selected==='VOICE_CODE'?'FACE_ONLY':'VOICE_CODE';toast(x.message)}};$('#newVoiceCode').onclick=async()=>{try{const result=await api('/api/mode',{method:'POST',body:JSON.stringify({mode:'VOICE_CODE'})});renderMode(result.mode,result.code,result.seconds)}catch(e){toast(e.message)}};$('#remoteUnlock').onclick=async()=>{try{await api('/api/unlock',{method:'POST'});toast('Đã gửi lệnh mở khóa')}catch(e){toast(e.message)}};$('#emergencyLock').onclick=async()=>{await api('/api/lock',{method:'POST'});toast('Đã khóa cửa khẩn cấp')};
+
+let doorLockoutUntil = 0;
+let firmwareReportsDoor = false;
+let displayedDoorLock;
+
+function setLock(locked) {
+  if (displayedDoorLock === locked) return;
+  displayedDoorLock = locked;
+  const icon = $('#lockIcon');
+  const known = typeof locked === 'boolean';
+  $('#lockLabel').textContent = known ? (locked ? 'ĐANG KHÓA' : 'ĐÃ MỞ KHÓA') : 'CHƯA RÕ TRẠNG THÁI CHỐT';
+  icon.className = 'lock-icon ' + (known ? (locked ? 'locked' : 'open') : 'unknown');
+  icon.innerHTML = `<i data-lucide="${known ? (locked ? 'lock-keyhole' : 'lock-keyhole-open') : 'circle-help'}"></i>`;
+  if (window.lucide) lucide.createIcons();
+  $('#unlockProgress').style.width = locked === false ? '100%' : '0%';
+}
+
+function updateLockoutDisplay() {
+  const seconds = Math.max(0, Math.ceil((doorLockoutUntil - performance.now()) / 1000));
+  const warning = $('#doorLockout');
+  const text = seconds ? `Khóa tạm · còn ${seconds} giây` : '';
+  if (warning.textContent !== text) warning.textContent = text;
+  warning.classList.toggle('hidden', !seconds);
+  $('#remoteUnlock').disabled = Boolean(seconds);
+  updateVoiceCodeButton();
+}
+
+function renderDoorStatus(message) {
+  if ('locked' in message) setLock(message.locked);
+  if ('door_reporting' in message) {
+    firmwareReportsDoor = message.door_reporting;
+    const duration = $('#unlockDuration');
+    duration.disabled = firmwareReportsDoor;
+    $('#doorTimingHint').classList.toggle('hidden', !firmwareReportsDoor);
+    if (firmwareReportsDoor) {
+      duration.value = 10;
+      updateOutput(duration);
+    }
+  }
+  if (Number.isFinite(message.lockout_remaining_ms)) {
+    doorLockoutUntil = performance.now() + message.lockout_remaining_ms;
+    updateLockoutDisplay();
+  }
+}
+
+function setEsp(on){$('#espDot').className='dot '+(on?'online':'offline');$('#espStatus').textContent=on?'Thiết bị cửa đang kết nối':'Thiết bị cửa ngoại tuyến'}function renderTelemetry(t={}){const states={open:'Đang mở',OPEN:'Đang mở',closed:'Đang đóng',CLOSED:'Đang đóng',unknown:'Chưa có dữ liệu'};$('#telemetry').textContent=`Trạng thái cửa: ${states[t.door]||t.door||'Chưa có dữ liệu'}`}
+const eventIcons = new Map([
+  ['Mở cửa từ xa', ['door-open', '🚪', 'open']],
+  ['Mở cửa thành công', ['key-round', '🔑', 'open']],
+  ['Từ chối mã đọc', ['mic-off', '🎙', 'warn']],
+  ['Chặn giả mạo', ['shield-alert', '⚠', 'bad']],
+  ['Chưa nhận diện được', ['scan-face', '◉', 'warn']],
+]);
+let eventIconsQueued = false;
+
+function eventThumbnail(result, imagePath) {
+  const [iconName, symbol, tone] = eventIcons.get(result) || ['history', '◷', 'neutral'];
+  const thumbnail = document.createElement('div');
+  thumbnail.className = `event-thumbnail ${tone}`;
+  const icon = document.createElement('i');
+  icon.setAttribute('data-lucide', iconName);
+  icon.setAttribute('aria-hidden', 'true');
+  const fallback = document.createElement('span');
+  fallback.className = 'event-thumbnail-symbol';
+  fallback.setAttribute('aria-hidden', 'true');
+  fallback.textContent = symbol;
+  thumbnail.append(icon, fallback);
+
+  if (imagePath) {
+    const image = document.createElement('img');
+    image.alt = 'Ảnh ghi nhận sự kiện';
+    image.loading = 'lazy';
+    image.addEventListener('error', () => image.remove(), {once: true});
+    image.src = `/static/${imagePath}`;
+    thumbnail.append(image);
+  }
+  return thumbnail;
+}
+
+function addEvent(event, prepend = false) {
+  const list = $('#events');
+  const result = event.result || 'Sự kiện';
+  const row = document.createElement('div');
+  row.className = 'event';
+  const thumbnail = eventThumbnail(result, event.image_path);
+
+  const details = document.createElement('div');
+  const user = document.createElement('b');
+  user.textContent = event.user || 'Hệ thống';
+  const stamp = document.createElement('small');
+  stamp.textContent = `${result} · ${new Date(event.timestamp || Date.now()).toLocaleTimeString('vi-VN')}`;
+  details.append(user, stamp);
+
+  const tag = document.createElement('span');
+  tag.className = 'tag';
+  tag.textContent = result;
+  if (result.includes('giả')) tag.classList.add('bad');
+  else if (result === 'Chưa nhận diện được' || result.includes('Từ chối')) tag.classList.add('warn');
+  row.append(thumbnail, details, tag);
+  if (prepend) list.prepend(row);
+  else list.append(row);
+  $('#eventCount').textContent = `${list.children.length} sự kiện`;
+  if (window.lucide && !eventIconsQueued) {
+    eventIconsQueued = true;
+    queueMicrotask(() => {
+      eventIconsQueued = false;
+      lucide.createIcons();
+    });
+  }
+}
+async function loadData(){try{let s=await api('/api/status');renderModels(s.models);setLock(s.locked);$('#cameraSource').value=s.camera_source;renderMode(s.mode,s.voice_challenge?.code,s.voice_challenge?.seconds,s.voice_challenge?.mic_state);$('#camUrl').value=s.camera_url;let t=s.thresholds;for(const [id,key] of [['faceThreshold','face_threshold'],['spoofThreshold','spoof_threshold'],['unlockDuration','unlock_duration']]){if(t[key]!=null)$('#'+id).value=t[key];updateOutput($('#'+id))}setEsp(s.telemetry.online);renderTelemetry(s.telemetry);renderDoorStatus(s);let ev=await api('/api/events');ev.reverse().forEach(x=>addEvent(x,true));}catch(e){toast(e.message)}}
+
+async function loadMembers() {
+  const request = ++memberListRequest;
+  const list = $('#members');
+  let members;
+  try {
+    members = await api('/api/members');
+  } catch {
+    if (request !== memberListRequest) return;
+    if (!enrollmentMembers.size) {
+      enrollmentMemberSelect.options[0].textContent = 'Không tải được danh sách thành viên';
+    }
+    toast('Không tải được danh sách thành viên.');
+    return;
+  }
+  if (request !== memberListRequest) return;
+  const previous = enrollmentMemberSelect.value;
+  enrollmentMembers = new Map(members.map(member => [member.user_id, member]));
+  const placeholder = new Option(members.length ? 'Chọn thành viên' : 'Chưa có thành viên', '');
+  placeholder.disabled = true;
+  enrollmentMemberSelect.replaceChildren(placeholder);
+
+  const rows = document.createDocumentFragment();
+  for (const member of members) {
+    const name = member.display_name || member.user_id;
+    const label = name === member.user_id ? name : `${name} · ${member.user_id}`;
+    enrollmentMemberSelect.add(new Option(label, member.user_id));
+    const row = document.createElement('div');
+    row.className = 'member';
+    const text = document.createElement('span');
+    text.textContent = label;
+    const remove = document.createElement('button');
+    remove.type = 'button';
+    remove.dataset.del = member.user_id;
+    remove.textContent = 'Xóa';
+    row.append(text, remove);
+    rows.append(row);
+  }
+  if (!members.length) {
+    const empty = document.createElement('small');
+    empty.className = 'hint';
+    empty.textContent = 'Chưa có thành viên';
+    rows.append(empty);
+  }
+  enrollmentMemberSelect.value = enrollmentMembers.has(previous) ? previous : '';
+  list.replaceChildren(rows);
+  syncEnrollmentControls();
+}
+document.querySelectorAll('.tab').forEach(button => button.onclick = () => {
+  document.querySelectorAll('.tab').forEach(tab => tab.classList.toggle('active', tab === button));
+  document.querySelectorAll('.tab-content').forEach(panel => panel.classList.add('hidden'));
+  $('#tab-' + button.dataset.tab).classList.remove('hidden');
+  if (button.dataset.tab === 'enroll') {
+    updateFacePreview(Date.now() - lastLiveFrameAt <= 3000 ? $('#video').getAttribute('src') : null);
+    if (!faceVideoCapture && !facePhotoUploading) loadMembers();
+  }
+});
+$('#reloadModels').onclick=async()=>{try{let x=await api('/api/models/reload',{method:'POST'});renderModels(x.models);toast('Đã cập nhật trạng thái hệ thống')}catch(e){toast(e.message)}};$('#cameraSource').onchange=async e=>{try{await api('/api/camera',{method:'POST',body:JSON.stringify({source:e.target.value,url:$('#camUrl').value})});toast('Đã đổi nguồn camera')}catch(x){toast(x.message)}};$('#camUrl').onchange=()=>$('#cameraSource').dispatchEvent(new Event('change'));$('#mode').onchange = async event => {
+  const selected = event.target.value;
+  try {
+    const result = await api('/api/mode', {method: 'POST', body: JSON.stringify({mode: selected, defer_code: true})});
+    renderMode(result.mode, result.code, result.seconds, result.mic_state);
+  } catch (error) {
+    event.target.value = selected === 'VOICE_CODE' ? 'FACE_ONLY' : 'VOICE_CODE';
+    toast(error.message);
+  }
+};
+$('#newVoiceCode').onclick = async () => {
+  if ($('#newVoiceCode').disabled) return;
+  creatingVoiceCode = true;
+  updateVoiceCodeButton();
+  $('#voiceCountdown').textContent = 'Đang tạo mã…';
+  try {
+    const result = await api('/api/voice/challenge', {method: 'POST'});
+    if ($('#mode').value === 'VOICE_CODE') {
+      renderMode(result.mode, result.code, result.seconds, result.mic_state);
+    }
+  } catch (error) {
+    if ($('#mode').value === 'VOICE_CODE') {
+      renderMicCapture({phase: 'error', message: error.message});
+    }
+  } finally {
+    creatingVoiceCode = false;
+    updateVoiceCodeButton();
+  }
+};
+$('#remoteUnlock').onclick = async () => {
+  try {
+    await api('/api/unlock', {method: 'POST'});
+    toast(firmwareReportsDoor ? 'Đã mở chốt.' : 'Đã gửi lệnh mở khóa');
+  } catch (error) {
+    toast(error.message);
+  }
+};
+$('#emergencyLock').onclick = async () => {
+  try {
+    await api('/api/lock', {method: 'POST'});
+    toast('Đã khóa chốt.');
+  } catch (error) {
+    toast(error.message);
+  }
+};
 function updateOutput(el){let o=$('#'+el.id.replace('Threshold','Out').replace('unlockDuration','durationOut'));if(o)o.textContent=el.id==='unlockDuration'?`${el.value} giây`:Number(el.value).toFixed(2)}async function saveThresholds(){let body={face_threshold:+$('#faceThreshold').value,spoof_threshold:+$('#spoofThreshold').value, unlock_duration:+$('#unlockDuration').value};try{await api('/api/thresholds',{method:'POST',body:JSON.stringify(body)})}catch(e){toast(e.message)}}document.querySelectorAll('.slider-group input').forEach(x=>{x.oninput=()=>{updateOutput(x);saveThresholds()}});
-$('#enrollForm').onsubmit=async e=>{e.preventDefault();try{await api('/api/enroll/face',{method:'POST',body:new FormData(e.target)});toast('Đã đăng ký khuôn mặt');e.target.reset();loadMembers()}catch(x){toast(x.message)}};$('#members').onclick=async e=>{let id=e.target.dataset.del;if(id&&confirm(`Xóa thành viên ${id}?`)){await api('/api/members/'+encodeURIComponent(id),{method:'DELETE'});loadMembers()}};
-async function finishFaceVideoCapture(cancelled=false){if(!faceVideoCapture)return;const capture=faceVideoCapture;faceVideoCapture=null;clearInterval(capture.timer);$('#currentFaceSample').disabled=false;$('#currentFaceSample').textContent='Quay 10 giây · lấy 30 ảnh liên tục';$('#cancelFaceVideo').classList.add('hidden');if(cancelled){$('#faceVideoProgress').classList.add('hidden');toast('Đã hủy quét video');return}$('#faceVideoProgress').textContent=`Đã lấy ${capture.frames.length} khung hình; đang lọc khung rõ…`;if(capture.frames.length<3){$('#faceVideoProgress').classList.add('hidden');toast('Chưa lấy đủ hình. Kiểm tra camera đang có hình rồi thử lại.');return}try{let form=$('#enrollForm'),x=await api('/api/enroll/face/video-frames',{method:'POST',body:JSON.stringify({user_id:capture.user_id,display_name:capture.display_name,frames:capture.frames,allow_same_user:$('#allowSameFace').checked})});$('#faceVideoProgress').classList.add('hidden');toast(`Đã thêm ${x.added} mẫu rõ cho ${x.user_id}; bỏ qua ${x.rejected} khung mờ/không thấy mặt`);loadMembers()}catch(e){$('#faceVideoProgress').classList.remove('hidden');$('#faceVideoProgress').textContent=e.message;toast(e.message)}}
-$('#currentFaceSample').onclick=()=>{let form=$('#enrollForm'),user_id=form.elements.user_id.value.trim();if(!user_id){toast('Nhập mã người dùng trước');return}let allowSame=$('#allowSameFace').checked;if(lastLiveKnownUser&&(!allowSame||lastLiveKnownUser!==user_id)){let message='Khuôn mặt đang khớp với ID '+lastLiveKnownUser+' đã có trong dữ liệu. Thu đăng ký mới bị dừng.';$('#faceVideoProgress').classList.remove('hidden');$('#faceVideoProgress').textContent=message+' Muốn bổ sung góc cho đúng ID này, nhập ID khớp và bật tùy chọn.';toast(message);return}if(Date.now()-lastLiveFrameAt>2000){toast('Camera chưa có hình trực tiếp');return}faceVideoCapture={user_id,display_name:form.elements.display_name.value.trim(),frames:[],startedAt:Date.now(),lastAt:0};$('#currentFaceSample').disabled=true;$('#currentFaceSample').textContent='Đang thu ảnh…';$('#cancelFaceVideo').classList.remove('hidden');$('#faceVideoProgress').classList.remove('hidden');$('#faceVideoProgress').textContent='Nhìn thẳng camera, sau đó quay nhẹ trái, phải rồi nhìn thẳng lại.';faceVideoCapture.timer=setInterval(()=>{if(!faceVideoCapture)return;let elapsed=Date.now()-faceVideoCapture.startedAt,remaining=Math.max(0,10-Math.floor(elapsed/1000)),step=Math.min(4,Math.floor(elapsed/2000)),guides=["Nhìn thẳng camera · mặt chính diện","Quay nhẹ sang trái khoảng 20°","Quay nhẹ sang trái thêm khoảng 20°","Quay nhẹ sang phải khoảng 20°","Trở lại nhìn thẳng camera"];$('#faceVideoProgress').textContent=`${guides[step]} · còn ${remaining} giây · ${faceVideoCapture.frames.length} khung hình`;if(elapsed>=10000)finishFaceVideoCapture()},200)};
-$('#cancelFaceVideo').onclick=()=>finishFaceVideoCapture(true);
-async function captureVoiceSamples(seconds=6){const stream=await navigator.mediaDevices.getUserMedia({audio:true});const ctx=new AudioContext(),source=ctx.createMediaStreamSource(stream),processor=ctx.createScriptProcessor(4096,1,1),chunks=[];source.connect(processor);processor.connect(ctx.destination);processor.onaudioprocess=e=>chunks.push(new Float32Array(e.inputBuffer.getChannelData(0)));try{await new Promise(resolve=>setTimeout(resolve,seconds*1000));const samples=new Float32Array(chunks.reduce((n,x)=>n+x.length,0));let offset=0;for(const chunk of chunks){samples.set(chunk,offset);offset+=chunk.length}return{samples:Array.from(samples),sample_rate:ctx.sampleRate}}finally{processor.disconnect();source.disconnect();stream.getTracks().forEach(t=>t.stop());await ctx.close()}}
-$('#recordEspVoice').onclick=async()=>{const button=$('#recordEspVoice');button.disabled=true;button.textContent='Đang chờ thiết bị cửa…';try{await api('/api/voice/capture',{method:'POST'});setTimeout(()=>{if(button.textContent.startsWith('Đang chờ')){button.textContent='🎙 Dùng micro cửa';button.disabled=!/^\d{6}$/.test($('#voiceCode').textContent)}},12000)}catch(e){toast(e.message);button.textContent='🎙 Dùng micro cửa';button.disabled=!/^\d{6}$/.test($('#voiceCode').textContent)}};
-$('#recordVoice').onclick=async()=>{const button=$('#recordVoice');button.disabled=true;button.textContent='Đang nghe · đọc từng số…';try{if(!navigator.mediaDevices?.getUserMedia)throw Error('Trình duyệt không hỗ trợ microphone');const audio=await captureVoiceSamples(7);const result=await api('/api/verify-voice',{method:'POST',body:JSON.stringify(audio)});renderMode('VOICE_CODE',null,0);toast(`Đọc đúng mã (${result.transcript}). Đã gửi lệnh mở cửa.`)}catch(e){toast(e.message)}finally{button.textContent='Dùng micro máy tính';button.disabled=!$('#voiceCode').textContent.match(/^\d{6}$/)||$('#mode').value!=='VOICE_CODE'}};
-if(window.lucide)lucide.createIcons();connect();loadData();setInterval(()=>{if(!$('#lockLabel').textContent.includes('KHÓA')){let p=$('#unlockProgress');p.style.width='75%'}},600);
+for (const input of enrollmentForm.elements.enrollment_mode) {
+  input.onchange = () => {
+    enrollmentForm.elements.image.value = '';
+    resetEnrollmentStatus();
+    syncEnrollmentControls();
+  };
+}
+enrollmentMemberSelect.onchange = () => {
+  enrollmentForm.elements.image.value = '';
+  resetEnrollmentStatus();
+  syncEnrollmentControls();
+};
+
+enrollmentForm.onsubmit = async event => {
+  event.preventDefault();
+  if (faceVideoCapture || facePhotoUploading) return;
+  const image = enrollmentForm.elements.image;
+  if (!image.files[0]) return;
+  try {
+    const target = enrollmentTarget();
+    const body = new FormData();
+    for (const [key, value] of Object.entries(target)) body.set(key, String(value));
+    body.set('image', image.files[0]);
+    facePhotoUploading = true;
+    syncEnrollmentControls();
+    showEnrollmentStatus('Đang xử lý ảnh…');
+    const result = await api('/api/enroll/face', {method: 'POST', body});
+    const memberName = target.display_name || target.user_id;
+    showEnrollmentStatus(`Đã lưu 1 mẫu cho ${memberName}. Tổng cộng ${result.samples} mẫu.`, 'success');
+    image.value = '';
+    if (!target.allow_same_user) {
+      enrollmentForm.elements.user_id.value = '';
+      enrollmentForm.elements.display_name.value = '';
+    }
+    await loadMembers();
+  } catch (error) {
+    showEnrollmentStatus(error.message, 'error');
+  } finally {
+    facePhotoUploading = false;
+    syncEnrollmentControls();
+  }
+};
+
+$('#members').onclick = async event => {
+  const id = event.target.dataset.del;
+  if (!id || faceVideoCapture || facePhotoUploading || !confirm(`Xóa thành viên ${id}?`)) return;
+  try {
+    await api('/api/members/' + encodeURIComponent(id), {method: 'DELETE'});
+    await loadMembers();
+  } catch (error) {
+    toast(error.message);
+  }
+};
+
+function setFaceCaptureStep(step, markComplete = false) {
+  faceCaptureSteps.forEach((item, index) => {
+    if (index === step) item.setAttribute('aria-current', 'step');
+    else item.removeAttribute('aria-current');
+    item.toggleAttribute('data-complete', markComplete && index < step);
+  });
+}
+
+function startFaceRecordingCountdown(captureBadge) {
+  const startedAt = performance.now();
+  let previousStep;
+  function updateCountdown() {
+    const elapsed = Math.min(FACE_VIDEO_RECORD_MS, performance.now() - startedAt);
+    $('#faceCaptureMeter').value = elapsed / 1000;
+    captureBadge.textContent = `${Math.ceil((FACE_VIDEO_RECORD_MS - elapsed) / 1000)} giây`;
+    const step = faceCaptureGuidance.findIndex(guidance => elapsed < guidance.end);
+    if (step === previousStep) return;
+    previousStep = step;
+    setFaceCaptureStep(step);
+    showEnrollmentStatus(step < 0 ? 'Đang chọn những khung rõ nhất…' : faceCaptureGuidance[step].text);
+    if (step < 0) {
+      $('#cancelFaceVideo').classList.add('hidden');
+      captureBadge.classList.add('hidden');
+      $('#facePreview').classList.remove('recording');
+    }
+  }
+  updateCountdown();
+  return setInterval(updateCountdown, 250);
+}
+
+function showFaceScanProgress(event) {
+  const step = faceCaptureGuidance.findIndex(guidance => guidance.pose === event.pose);
+  setFaceCaptureStep(step, true);
+  const meter = $('#faceCaptureMeter');
+  meter.max = event.required;
+  meter.value = event.accepted;
+  $('#facePreview').style.setProperty('--scan-progress', `${100 * meter.value / meter.max}%`);
+  $('#faceCountdown').textContent = `Góc ${step + 1}/${faceCaptureGuidance.length}`;
+  if ($('#faceVideoProgress').textContent !== event.message) showEnrollmentStatus(event.message);
+}
+
+async function readFaceScan(target, signal) {
+  const response = await fetch('/api/enroll/face/scan', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify(target),
+    signal,
+  });
+  if (!response.ok) {
+    if (response.status === 404) throw Error('Máy chủ SmartDoor chưa nạp luồng quét mới. Hãy khởi động lại máy chủ.');
+    const error = await response.json().catch(() => ({}));
+    throw Error(error.detail || 'Không bắt đầu được lượt quét.');
+  }
+  if (!response.body) throw Error('Trình duyệt không mở được luồng quét.');
+
+  let pending = '';
+  const decoder = new TextDecoder();
+  const reader = response.body.getReader();
+  try {
+    while (true) {
+      const {value, done} = await reader.read();
+      pending += decoder.decode(value, {stream: !done});
+      const lines = pending.split('\n');
+      pending = lines.pop();
+      if (done && pending.trim()) lines.push(pending);
+      for (const line of lines) {
+        if (!line.trim()) continue;
+        const event = JSON.parse(line);
+        if (event.type === 'progress') showFaceScanProgress(event);
+        if (event.type === 'error') throw Error(event.message);
+        if (event.type === 'complete') return event;
+      }
+      if (done) throw Error('Kết nối quét đã ngắt. Hãy thử lại.');
+    }
+  } finally {
+    await reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
+}
+
+$('#currentFaceSample').onclick = async () => {
+  if (faceVideoCapture || facePhotoUploading) return;
+  let target;
+  try {
+    target = enrollmentTarget();
+  } catch (error) {
+    showEnrollmentStatus(error.message, 'error');
+    (isAppendingFace() ? enrollmentMemberSelect : enrollmentForm.elements.user_id).focus();
+    return;
+  }
+  if (Date.now() - lastLiveFrameAt > 3000) {
+    showEnrollmentStatus('Camera chưa có hình trực tiếp. Kiểm tra nguồn camera rồi thử lại.', 'error');
+    return;
+  }
+  if (lastLiveKnownUser && (!target.allow_same_user || lastLiveKnownUser !== target.user_id)) {
+    showEnrollmentStatus(`Camera đang nhận diện mã ${lastLiveKnownUser}. Chọn đúng thành viên đang đứng trước camera để bổ sung.`, 'error');
+    return;
+  }
+
+  const append = target.allow_same_user;
+  const capture = new AbortController();
+  faceVideoCapture = capture;
+  const cancel = $('#cancelFaceVideo');
+  const preview = $('#facePreview');
+  const meter = $('#faceCaptureMeter');
+  const badge = $('#faceCountdown');
+  const canvas = $('#overlay');
+  canvas.getContext('2d')?.clearRect(0, 0, canvas.width, canvas.height);
+  resetEnrollmentStatus();
+  cancel.classList.remove('hidden');
+  badge.textContent = append ? '10 giây' : 'Góc 1/3';
+  badge.classList.remove('hidden');
+  preview.classList.add('recording');
+  syncEnrollmentControls();
+
+  let countdown;
+  try {
+    let result;
+    if (append) {
+      countdown = startFaceRecordingCountdown(badge);
+      result = await api('/api/enroll/face/recording', {
+        method: 'POST',
+        body: JSON.stringify(target),
+        signal: capture.signal,
+      });
+      clearInterval(countdown);
+    } else {
+      showEnrollmentStatus('Đang bắt đầu quét…');
+      result = await readFaceScan(target, capture.signal);
+      setFaceCaptureStep(faceCaptureGuidance.length, true);
+      preview.style.setProperty('--scan-progress', '100%');
+    }
+    meter.value = meter.max;
+    cancel.classList.add('hidden');
+    badge.classList.add('hidden');
+    const coverage = append && result.phases_with_samples < faceCaptureGuidance.length
+      ? ` Có mẫu đạt ở ${result.phases_with_samples}/${faceCaptureGuidance.length} đoạn quay.` : '';
+    const memberName = target.display_name || target.user_id;
+    showEnrollmentStatus(`Đã lưu ${result.added} mẫu cho ${memberName}. Tổng cộng ${result.samples} mẫu.${coverage}`, 'success');
+    await loadMembers();
+  } catch (error) {
+    resetEnrollmentStatus();
+    showEnrollmentStatus(capture.signal.aborted ? (append ? 'Đã hủy quay.' : 'Đã hủy quét.') : error.message, 'error');
+  } finally {
+    clearInterval(countdown);
+    faceVideoCapture = null;
+    cancel.classList.add('hidden');
+    badge.classList.add('hidden');
+    preview.classList.remove('recording');
+    faceCaptureSteps.forEach(item => item.removeAttribute('aria-current'));
+    syncEnrollmentControls();
+  }
+};
+
+syncEnrollmentControls();
+$('#cancelFaceVideo').onclick = () => faceVideoCapture?.abort();
+if(window.lucide)lucide.createIcons();connect();loadData();setInterval(updateLockoutDisplay,250);

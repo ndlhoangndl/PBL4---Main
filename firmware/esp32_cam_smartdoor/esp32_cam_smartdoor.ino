@@ -49,8 +49,8 @@ void configureCamera() {
   cameraConfig.ledc_timer = LEDC_TIMER_0;
   cameraConfig.ledc_channel = LEDC_CHANNEL_0;
   cameraConfig.pixel_format = PIXFORMAT_JPEG;
-  cameraConfig.frame_size = FRAMESIZE_QVGA;
-  cameraConfig.jpeg_quality = 12;
+  cameraConfig.frame_size = FRAMESIZE_VGA;
+  cameraConfig.jpeg_quality = 10;
   cameraConfig.fb_count = 2;
   cameraConfig.grab_mode = CAMERA_GRAB_LATEST;
   cameraConfig.fb_location = CAMERA_FB_IN_PSRAM;

@@ -22,6 +22,10 @@ def upsert_member(user_id, display_name=None):
         db.execute("INSERT INTO members VALUES (?, ?, ?) ON CONFLICT(user_id) DO UPDATE SET display_name=excluded.display_name",
                    (user_id, display_name or user_id, datetime.now(timezone.utc).isoformat()))
 
+def member_exists(user_id):
+    with connect() as db:
+        return db.execute("SELECT 1 FROM members WHERE user_id = ?", (user_id,)).fetchone() is not None
+
 def delete_member(user_id):
     with connect() as db:
         db.execute("DELETE FROM members WHERE user_id=?", (user_id,))
