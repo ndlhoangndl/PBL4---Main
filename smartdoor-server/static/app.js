@@ -1,6 +1,38 @@
 const $=s=>document.querySelector(s), api=async(url,opt={})=>{const r=await fetch(url,{...opt,headers:{...(opt.body instanceof FormData?{}:{'Content-Type':'application/json'}),...(opt.headers||{})}});let x=await r.json().catch(()=>({}));if(!r.ok)throw Error(x.detail||'Yêu cầu thất bại');return x};let socket,recorder,mediaStream,toastTimer,faceVideoCapture=null,lastLiveFrameAt=0,lastLiveKnownUser=null;
 function toast(s){const e=$('#toast');e.textContent=s;e.classList.add('show');clearTimeout(toastTimer);toastTimer=setTimeout(()=>e.classList.remove('show'),2800)}
-function connect(){socket=new WebSocket(`${location.protocol==='https:'?'wss':'ws'}://${location.host}/ws`);socket.onmessage=e=>{let m=JSON.parse(e.data);if(m.type==='frame')draw(m);if(m.type==='status'){renderModels(m.models);renderDoorStatus(m);if(m.telemetry)renderTelemetry(m.telemetry)}if(m.type==='event')addEvent(m,true);if(m.type==='lock')setLock(m.locked);if(m.type==='mode'){renderMode(m.mode,m.code,m.seconds,m.mic_state);toast(m.source==='hardware'?'Chế độ được đổi bằng nút phần cứng':'Đã đổi chế độ xác thực')}if(m.type==='voice_expired'){renderMode('VOICE_CODE',null,0);toast('Mã đọc đã hết hạn; hãy tạo mã mới.')}if(m.type==='mic_capture')renderMicCapture(m);if(m.type==='voice_result'){toast(m.message);if(m.ok)renderMode('VOICE_CODE',null,0);else renderMicCapture({phase:'error',message:m.message})}if(m.type==='telemetry'){renderTelemetry(m.telemetry);renderDoorStatus(m)}if(m.type==='esp32')setEsp(m.online);if(m.type==='camera_source'){ $('#cameraSource').value=m.source; if(m.url)$('#camUrl').value=m.url }if(m.type==='notice')toast(m.message)};socket.onclose=()=>setTimeout(connect,2000)}
+function connect() {
+  socket = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws`);
+  socket.onmessage = event => {
+    const message = JSON.parse(event.data);
+    switch (message.type) {
+      case 'frame': draw(message); break;
+      case 'status':
+        renderModels(message.models);
+        renderDoorStatus(message);
+        if (message.telemetry) renderTelemetry(message.telemetry);
+        renderVoiceState(message);
+        break;
+      case 'event': addEvent(message, true); break;
+      case 'lock': setLock(message.locked); break;
+      case 'mode':
+        renderVoiceState(message);
+        if (message.source === 'hardware') toast('Đã đổi chế độ bằng nút trên cửa.');
+        break;
+      case 'voice_status': renderVoiceState(message); break;
+      case 'telemetry':
+        renderTelemetry(message.telemetry);
+        renderDoorStatus(message);
+        break;
+      case 'esp32': setEsp(message.online); break;
+      case 'camera_source':
+        $('#cameraSource').value = message.source;
+        if (message.url) $('#camUrl').value = message.url;
+        break;
+      case 'notice': toast(message.message); break;
+    }
+  };
+  socket.onclose = () => setTimeout(connect, 2000);
+}
 const FACE_VIDEO_RECORD_MS = 10000;
 const faceCaptureSteps = Array.from(document.querySelectorAll('#faceCaptureSteps span'));
 const faceCaptureGuidance = [
@@ -147,48 +179,59 @@ function draw(m) {
   renderTelemetry(m.telemetry);
 }
 function renderModels(models={}){const names={'Model 1':'Phát hiện khuôn mặt','Model 2':'Nhận diện thành viên','Model 3':'Chống giả mạo','Model 4':'Nhận dạng giọng nói'};$('#models').innerHTML=Object.entries(models).map(([n,s])=>`<span class="model-badge ${s.includes('Bypass')||s.includes('Thiếu')||s.includes('Lỗi')?'bypass':''}"><i></i>${names[n]||n}: ${s.replace(/^Whisper · /,'')}</span>`).join('')}
-let voicePhase = null;
-let creatingVoiceCode = false;
-const busyVoicePhases = new Set(['preparing', 'recording', 'checking']);
+let voiceMode = 'FACE_ONLY';
+let voiceChallenge = null;
+let voiceDeadline = 0;
+let lastVoiceReport = 0;
+let voiceActionInFlight = false;
 
-function updateVoiceCodeButton() {
-  $('#newVoiceCode').disabled = creatingVoiceCode || busyVoicePhases.has(voicePhase) ||
-    doorLockoutUntil > performance.now();
+function setVoiceText(selector, value) {
+  const element = $(selector);
+  if (element.textContent !== value) element.textContent = value;
 }
 
-function renderMode(mode, code = null, seconds = 0, micState = null) {
+function renderVoiceState({mode, voice_challenge: challenge}) {
   if (!mode) return;
+  if (challenge && challenge.reported_at_ms < lastVoiceReport) return;
+  voiceMode = mode;
   $('#mode').value = mode;
-  const voice = mode === 'VOICE_CODE';
-  const panel = $('#voiceChallengePanel');
-  const codeNode = $('#voiceCode');
-  panel.classList.toggle('hidden', !voice);
-  panel.classList.toggle('expired', voice && !code);
-
-  if (code && code === codeNode.textContent && micState === 'preparing' &&
-      (voicePhase === 'recording' || voicePhase === 'checking')) return;
-
-  codeNode.textContent = code || '------';
-  voicePhase = null;
-  $('#voiceCountdown').textContent = code ? `Mã còn hiệu lực ${seconds} giây` : 'Nhấn Tạo mã mới để bắt đầu.';
-  if (micState) renderMicCapture({phase: micState});
-  else updateVoiceCodeButton();
+  voiceChallenge = challenge?.code && Number.isFinite(challenge.remaining_ms) ? challenge : null;
+  if (voiceChallenge) {
+    lastVoiceReport = voiceChallenge.reported_at_ms;
+    voiceDeadline = performance.now() + voiceChallenge.remaining_ms;
+  }
+  setVoiceText('#voiceCode', voiceChallenge?.code || '------');
+  let hint = 'Bấm nút xanh để chuyển sang đọc mã.';
+  if (!voiceChallenge) hint = 'Máy chủ chưa gửi mã 5 phút. Hãy khởi động lại SmartDoor.';
+  else if (mode === 'VOICE_CODE') hint = 'Đọc khi web báo đang thu. Để thu lại, bấm Thu lại hoặc giữ nút xanh rồi bấm nút đỏ.';
+  setVoiceText('#voiceHint', hint);
+  updateVoiceDisplay();
 }
 
-function renderMicCapture({phase, seconds, message}) {
-  if ($('#mode').value !== 'VOICE_CODE') return;
-  if (phase !== 'error' && !/^\d{6}$/.test($('#voiceCode').textContent)) return;
-  const labels = {
-    preparing: 'Micro cửa đang chuẩn bị. Chờ báo đang thu rồi đọc.',
-    recording: `Micro cửa đang thu ${seconds ?? 7} giây. Đọc mã ngay.`,
+function updateVoiceDisplay() {
+  const remaining = Math.max(0, Math.ceil((voiceDeadline - performance.now()) / 1000));
+  const time = [Math.floor(remaining / 60), remaining % 60].map(value => String(value).padStart(2, '0')).join(':');
+  setVoiceText('#voiceCountdown', voiceChallenge ? time : '--:--');
+
+  const phases = {
+    preparing: 'Micro cửa đang chuẩn bị…',
+    recording: 'Đang thu. Hãy đọc mã.',
     checking: 'Đang kiểm tra mã đã đọc…',
-    model_missing: 'Model Whisper chưa sẵn sàng.',
-    error: message || 'Không thu được âm thanh từ micro cửa.',
+    unlocking: 'Đang chờ ESP xác nhận mở chốt…',
   };
-  if (!(phase in labels)) return;
-  voicePhase = phase;
-  $('#voiceCountdown').textContent = labels[phase];
-  updateVoiceCodeButton();
+  let status = '';
+  if (voiceMode === 'VOICE_CODE' && voiceChallenge) {
+    if (doorLockoutUntil > performance.now()) status = 'Đang khóa tạm. Chờ hết thời gian rồi thử lại.';
+    else status = phases[voiceChallenge?.mic_state] || voiceChallenge?.message || 'Sẵn sàng thu.';
+  }
+  const buttonsBusy = voiceActionInFlight || !voiceChallenge || Boolean(voiceChallenge.mic_state) ||
+    doorLockoutUntil > performance.now();
+  $('#renewVoiceCode').disabled = buttonsBusy;
+  $('#retryVoiceCapture').disabled = buttonsBusy || voiceMode !== 'VOICE_CODE';
+
+  const statusNode = $('#voiceCaptureStatus');
+  statusNode.classList.toggle('hidden', !status);
+  setVoiceText('#voiceCaptureStatus', status);
 }
 
 let doorLockoutUntil = 0;
@@ -214,7 +257,7 @@ function updateLockoutDisplay() {
   if (warning.textContent !== text) warning.textContent = text;
   warning.classList.toggle('hidden', !seconds);
   $('#remoteUnlock').disabled = Boolean(seconds);
-  updateVoiceCodeButton();
+  updateVoiceDisplay();
 }
 
 function renderDoorStatus(message) {
@@ -300,7 +343,7 @@ function addEvent(event, prepend = false) {
     });
   }
 }
-async function loadData(){try{let s=await api('/api/status');renderModels(s.models);setLock(s.locked);$('#cameraSource').value=s.camera_source;renderMode(s.mode,s.voice_challenge?.code,s.voice_challenge?.seconds,s.voice_challenge?.mic_state);$('#camUrl').value=s.camera_url;let t=s.thresholds;for(const [id,key] of [['faceThreshold','face_threshold'],['spoofThreshold','spoof_threshold'],['unlockDuration','unlock_duration']]){if(t[key]!=null)$('#'+id).value=t[key];updateOutput($('#'+id))}setEsp(s.telemetry.online);renderTelemetry(s.telemetry);renderDoorStatus(s);let ev=await api('/api/events');ev.reverse().forEach(x=>addEvent(x,true));}catch(e){toast(e.message)}}
+async function loadData(){try{let s=await api('/api/status');renderModels(s.models);setLock(s.locked);$('#cameraSource').value=s.camera_source;renderVoiceState(s);$('#camUrl').value=s.camera_url;let t=s.thresholds;for(const [id,key] of [['faceThreshold','face_threshold'],['spoofThreshold','spoof_threshold'],['unlockDuration','unlock_duration']]){if(t[key]!=null)$('#'+id).value=t[key];updateOutput($('#'+id))}setEsp(s.telemetry.online);renderTelemetry(s.telemetry);renderDoorStatus(s);let ev=await api('/api/events');ev.reverse().forEach(x=>addEvent(x,true));}catch(e){toast(e.message)}}
 
 async function loadMembers() {
   const request = ++memberListRequest;
@@ -359,34 +402,30 @@ document.querySelectorAll('.tab').forEach(button => button.onclick = () => {
   }
 });
 $('#reloadModels').onclick=async()=>{try{let x=await api('/api/models/reload',{method:'POST'});renderModels(x.models);toast('Đã cập nhật trạng thái hệ thống')}catch(e){toast(e.message)}};$('#cameraSource').onchange=async e=>{try{await api('/api/camera',{method:'POST',body:JSON.stringify({source:e.target.value,url:$('#camUrl').value})});toast('Đã đổi nguồn camera')}catch(x){toast(x.message)}};$('#camUrl').onchange=()=>$('#cameraSource').dispatchEvent(new Event('change'));$('#mode').onchange = async event => {
-  const selected = event.target.value;
   try {
-    const result = await api('/api/mode', {method: 'POST', body: JSON.stringify({mode: selected, defer_code: true})});
-    renderMode(result.mode, result.code, result.seconds, result.mic_state);
+    const result = await api('/api/mode', {method: 'POST', body: JSON.stringify({mode: event.target.value})});
+    renderVoiceState(result);
   } catch (error) {
-    event.target.value = selected === 'VOICE_CODE' ? 'FACE_ONLY' : 'VOICE_CODE';
+    event.target.value = voiceMode;
     toast(error.message);
   }
 };
-$('#newVoiceCode').onclick = async () => {
-  if ($('#newVoiceCode').disabled) return;
-  creatingVoiceCode = true;
-  updateVoiceCodeButton();
-  $('#voiceCountdown').textContent = 'Đang tạo mã…';
+async function runVoiceAction(button, path) {
+  if (button.disabled) return;
+  voiceActionInFlight = true;
+  updateVoiceDisplay();
   try {
-    const result = await api('/api/voice/challenge', {method: 'POST'});
-    if ($('#mode').value === 'VOICE_CODE') {
-      renderMode(result.mode, result.code, result.seconds, result.mic_state);
-    }
+    renderVoiceState(await api(path, {method: 'POST', body: '{}'}));
   } catch (error) {
-    if ($('#mode').value === 'VOICE_CODE') {
-      renderMicCapture({phase: 'error', message: error.message});
-    }
+    toast(error.message === 'Not Found' ? 'Hãy khởi động lại SmartDoor để dùng nút mới.' : error.message);
   } finally {
-    creatingVoiceCode = false;
-    updateVoiceCodeButton();
+    voiceActionInFlight = false;
+    updateVoiceDisplay();
   }
-};
+}
+
+$('#renewVoiceCode').onclick = event => runVoiceAction(event.currentTarget, '/api/voice/code/renew');
+$('#retryVoiceCapture').onclick = event => runVoiceAction(event.currentTarget, '/api/voice/capture');
 $('#remoteUnlock').onclick = async () => {
   try {
     await api('/api/unlock', {method: 'POST'});

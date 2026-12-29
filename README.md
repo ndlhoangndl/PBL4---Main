@@ -6,7 +6,7 @@
 2. Chạy `start_server.bat` ở thư mục gốc hoặc `run.bat` trong `smartdoor-server`.
 3. Mở `http://127.0.0.1:8000/`. Chọn camera và phương thức mở cửa trên thanh điều khiển.
 
-Dashboard hỗ trợ nhận diện khuôn mặt và đọc mã sáu chữ số. Chọn **Micro cửa** để thu qua INMP441 hoặc dùng micro máy tính.
+Dashboard hỗ trợ nhận diện khuôn mặt và đọc mã sáu chữ số qua micro cửa INMP441.
 
 Trong **Thêm thành viên**, chọn **Quay 10 giây** để lấy mẫu từ camera trực tiếp. SmartDoor tạm dừng phát hiện mặt, đối chiếu danh tính và cảnh báo giả mạo trong khi quay, rồi lọc khung hình rõ để lưu sau khi quay xong.
 
@@ -60,6 +60,6 @@ Firmware tích hợp trong `sketch_nov9a/sketch_nov9a.ino` xử lý cả camera 
 
 ESP32-S3 dùng mic I2S tại GPIO 41 (BCLK), GPIO 42 (WS) và GPIO 40 (SD).
 
-Nhấn **GPIO2** để chuyển giữa khuôn mặt và đọc mã sáu số. Khi chuyển bằng nút GPIO2, mic INMP441 tự thu trong 7 giây sau khoảng 2 giây chuẩn bị. Đọc từng số khi dashboard báo **Đang thu**. Nếu chọn chế độ từ web, bấm **Tạo mã mới**. Micro cửa tự thu sau khoảng 2 giây chuẩn bị. GPIO1 mở cửa từ bên trong. Sau khi cửa đã mở rồi đóng lại, MC-38 kích hoạt đếm 5 giây để khóa chốt.
+Bấm rồi thả **GPIO2** để chuyển giữa khuôn mặt và đọc mã sáu số. Mã luôn hiện trên web, tự đổi sau 5 phút hoặc ngay khi đọc đúng. Khi bấm GPIO2 để chuyển sang đọc mã, micro cửa tự thu lượt đầu trong 7 giây sau khoảng 2 giây chuẩn bị. Để thu lại mã đang hiện, giữ **GPIO2** rồi bấm **GPIO1**, hoặc chọn **Thu lại** trên web. Nút **Tạo mã mới** đổi mã ngay. GPIO1 mở cửa từ bên trong. Sau khi cửa đã mở rồi đóng lại, MC-38 kích hoạt đếm 5 giây để khóa chốt.
 
 Sketch `firmware/esp32_mic_capture/esp32_mic_capture.ino` dành cho bo mic riêng. Với một ESP32-S3 chạy sketch tích hợp, chỉ nạp `sketch_nov9a/sketch_nov9a.ino`.

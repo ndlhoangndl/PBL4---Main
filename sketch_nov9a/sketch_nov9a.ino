@@ -91,7 +91,7 @@ class DebouncedInput {
 };
 
 enum class DoorEvent : uint8_t {
-  Unlock, FaceUnlock, VoiceUnlock, Lock, Presence, Spoof, VoiceRejected
+  Unlock, FaceUnlock, VoiceUnlock, Lock, Presence, VoiceRejected
 };
 
 struct ServerEvent {
@@ -121,8 +121,8 @@ struct ServerEndpoint {
 
 bool discoverSmartDoor(ServerEndpoint &endpoint);
 String serverUrl(const ServerEndpoint &endpoint, const char *path);
-bool pollMicCapture(const ServerEndpoint &endpoint);
-void captureAndSend(I2SClass &mic, int16_t *pcm, const ServerEndpoint &endpoint);
+String pollMicCapture(const ServerEndpoint &endpoint);
+void captureAndSend(I2SClass &mic, int16_t *pcm, const ServerEndpoint &endpoint, const String &captureId);
 
 enum class Sound : uint8_t { Correct, VoiceCorrect, Wrong };
 void handleServerEvent(const ServerEvent &event, uint32_t now);
@@ -134,7 +134,8 @@ DebouncedInput voiceButton(VOICE_BUTTON);
 DebouncedInput doorContact(MC38_PIN);
 WebSocketsClient socket;
 QueueHandle_t commands;
-QueueHandle_t modeButtonRequests;
+enum class AuthButtonEvent : uint8_t { ToggleMode, StartCapture };
+QueueHandle_t authButtonRequests;
 QueueHandle_t serverEndpoint;
 QueueHandle_t doorSnapshots;
 QueueHandle_t doorReplies;
@@ -366,9 +367,6 @@ DoorResult applyServerEvent(const ServerEvent &event, uint32_t now) {
       personPresent = true;
       lastPresenceAt = now;
       return DoorResult::Ok;
-    case DoorEvent::Spoof:
-      startBuzzer(3, 200, 150, now);
-      return DoorResult::Ok;
     case DoorEvent::VoiceRejected:
       if (lockoutActive) return DoorResult::Lockout;
       queueSound(Sound::Wrong);
@@ -433,7 +431,7 @@ void onSocketEvent(WStype_t type, uint8_t *payload, size_t length) {
   if (type == WStype_CONNECTED || type == WStype_DISCONNECTED) {
     socketOnline = type == WStype_CONNECTED;
     if (!socketOnline) {
-      xQueueReset(modeButtonRequests);
+      xQueueReset(authButtonRequests);
       xQueueReset(doorReplies);
     }
     Serial.println(socketOnline ? "[WS] Da ket noi SmartDoor." : "[WS] Mat ket noi.");
@@ -471,8 +469,6 @@ void onSocketEvent(WStype_t type, uint8_t *payload, size_t length) {
     event.type = DoorEvent::Presence;
   } else if (name == "VOICE_CODE_REJECTED") {
     event.type = DoorEvent::VoiceRejected;
-  } else if (name == "ALERT" && strcmp(message["type"] | "", "SPOOF_DETECTED") == 0) {
-    event.type = DoorEvent::Spoof;
   } else {
     return;
   }
@@ -632,11 +628,12 @@ void runNetwork(void *) {
     if (!socketOnline) reportedDoor = false;
     if (socketOnline) {
       lastSocketOkAt = millis();
-      uint8_t tap;
-      if (xQueueReceive(modeButtonRequests, &tap, 0) == pdTRUE) {
-        if (!socket.sendTXT("{\"event\":\"AUTH_MODE_TOGGLE\"}")) {
-          Serial.println("[NUT GIONG NOI] Gui yeu cau that bai.");
-        }
+      AuthButtonEvent authEvent;
+      while (xQueueReceive(authButtonRequests, &authEvent, 0) == pdTRUE) {
+        const char *message = authEvent == AuthButtonEvent::ToggleMode
+          ? R"({"event":"AUTH_MODE_TOGGLE"})"
+          : R"({"event":"VOICE_CAPTURE_REQUEST"})";
+        if (!socket.sendTXT(message)) Serial.println("[NUT GIONG NOI] Gui yeu cau that bai.");
       }
 
       const uint32_t now = millis();
@@ -674,22 +671,22 @@ String serverUrl(const ServerEndpoint &endpoint, const char *path) {
   return String("http://") + IPAddress(endpoint.ipv4).toString() + ":" + endpoint.port + path;
 }
 
-bool pollMicCapture(const ServerEndpoint &endpoint) {
+String pollMicCapture(const ServerEndpoint &endpoint) {
   HTTPClient http;
   http.setConnectTimeout(1000);
   http.setTimeout(1200);
-  if (!http.begin(serverUrl(endpoint, "/api/voice/capture/poll"))) return false;
-  const int status = http.GET();
+  if (!http.begin(serverUrl(endpoint, "/api/voice/capture/poll?capture_ids=1"))) return "";
   JsonDocument result;
-  bool requested = false;
-  if (status == HTTP_CODE_OK && !deserializeJson(result, http.getString())) {
-    requested = result["capture"] | false;
+  String captureId;
+  if (http.GET() == HTTP_CODE_OK && !deserializeJson(result, http.getString()) &&
+      (result["capture"] | false)) {
+    captureId = result["capture_id"] | "";
   }
   http.end();
-  return requested;
+  return captureId;
 }
 
-void captureAndSend(I2SClass &mic, int16_t *pcm, const ServerEndpoint &endpoint) {
+void captureAndSend(I2SClass &mic, int16_t *pcm, const ServerEndpoint &endpoint, const String &captureId) {
   if (lockoutActive) {
     Serial.println("[MIC] Dang khoa tam 30 giay sau nhieu lan doc sai.");
     return;
@@ -714,6 +711,7 @@ void captureAndSend(I2SClass &mic, int16_t *pcm, const ServerEndpoint &endpoint)
   http.setTimeout(25000);
   if (!http.begin(serverUrl(endpoint, "/api/verify-voice-pcm?sample_rate=16000"))) return;
   http.addHeader("Content-Type", "application/octet-stream");
+  http.addHeader("X-Capture-ID", captureId);
   const int status = http.POST(reinterpret_cast<uint8_t *>(pcm), samples * sizeof(int16_t));
   http.end();
   Serial.printf("[MIC] SmartDoor HTTP %d\n", status);
@@ -775,8 +773,9 @@ void runAudio(void *) {
     if (!micReady || !socketOnline || lockoutActive || millis() - lastPollAt < 700) continue;
     lastPollAt = millis();
     ServerEndpoint endpoint;
-    if (xQueuePeek(serverEndpoint, &endpoint, 0) == pdTRUE && pollMicCapture(endpoint)) {
-      captureAndSend(mic, pcm, endpoint);
+    if (xQueuePeek(serverEndpoint, &endpoint, 0) == pdTRUE) {
+      const String captureId = pollMicCapture(endpoint);
+      if (captureId.length()) captureAndSend(mic, pcm, endpoint, captureId);
     }
   }
 }
@@ -799,12 +798,12 @@ void setup() {
   startBuzzer(1, 200, 0, millis());
 
   commands = xQueueCreate(12, sizeof(ServerEvent));
-  modeButtonRequests = xQueueCreate(1, sizeof(uint8_t));
+  authButtonRequests = xQueueCreate(4, sizeof(AuthButtonEvent));
   serverEndpoint = xQueueCreate(1, sizeof(ServerEndpoint));
   sounds = xQueueCreate(8, sizeof(Sound));
   doorSnapshots = xQueueCreate(1, sizeof(DoorSnapshot));
   doorReplies = xQueueCreate(12, sizeof(DoorReply));
-  if (!commands || !modeButtonRequests || !serverEndpoint || !sounds || !doorSnapshots || !doorReplies) {
+  if (!commands || !authButtonRequests || !serverEndpoint || !sounds || !doorSnapshots || !doorReplies) {
     Serial.println("[SETUP] Thieu bo nho cho mang/am thanh.");
     return;
   }
@@ -812,6 +811,44 @@ void setup() {
   if (xTaskCreate(runNetwork, "smartdoor-net", 8192, nullptr, 2, nullptr) != pdPASS ||
       xTaskCreate(runAudio, "smartdoor-audio", 12288, nullptr, 1, nullptr) != pdPASS) {
     Serial.println("[SETUP] Khong khoi dong duoc tac vu mang hoac am thanh.");
+  }
+}
+
+void sendAuthButtonEvent(AuthButtonEvent event, uint32_t now) {
+  if (event == AuthButtonEvent::StartCapture && lockoutActive) return;
+  if (!socketOnline || !authButtonRequests ||
+      xQueueSend(authButtonRequests, &event, 0) != pdTRUE) {
+    startBuzzer(2, 100, 100, now);
+  }
+}
+
+void updateAuthButtons(uint32_t now) {
+  static bool modePressed = false;
+  static bool captureRequested = false;
+  const bool modeChanged = voiceButton.update(now);
+  const bool insideChanged = insideButton.update(now);
+
+  if (modeChanged && voiceButton.active()) {
+    modePressed = true;
+    captureRequested = false;
+  }
+
+  if (insideChanged && insideButton.active()) {
+    if (modePressed && voiceButton.active()) {
+      if (!captureRequested) {
+        captureRequested = true;
+        sendAuthButtonEvent(AuthButtonEvent::StartCapture, now);
+      }
+    } else if (!doorUnlocked) {
+      if (unlockDoor(now)) startBuzzer(1, 80, 0, now);
+    } else if (lockDoor(now) == DoorResult::DoorOpen) {
+      warnDoorOpen(now);
+    }
+  }
+
+  if (modeChanged && !voiceButton.active()) {
+    if (modePressed && !captureRequested) sendAuthButtonEvent(AuthButtonEvent::ToggleMode, now);
+    modePressed = false;
   }
 }
 
@@ -824,22 +861,7 @@ void loop() {
     wrongAttempts = 0;
     startBuzzer(1, 100, 0, now);
   }
-  if (insideButton.update(now) && insideButton.active()) {
-    if (!doorUnlocked) {
-      if (unlockDoor(now)) startBuzzer(1, 80, 0, now);
-    } else if (lockDoor(now) == DoorResult::DoorOpen) {
-      warnDoorOpen(now);
-    }
-  }
-
-  if (voiceButton.update(now) && voiceButton.active()) {
-    if (!lockoutActive && socketOnline && modeButtonRequests) {
-      const uint8_t tap = 1;
-      xQueueOverwrite(modeButtonRequests, &tap);
-    } else {
-      startBuzzer(2, 100, 100, now);
-    }
-  }
+  updateAuthButtons(now);
   if (commands) {
     ServerEvent event;
     while (xQueueReceive(commands, &event, 0) == pdTRUE) handleServerEvent(event, now);
