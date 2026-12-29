@@ -41,7 +41,7 @@ class AIEngine:
     def reload(self):
         with self.lock:
             antispoof_path = config.MODEL3_PATH
-            if not antispoof_path.is_file() and config.MODEL3_LEGACY_PATH.is_file():
+            if not config.USE_MINIFASNET_V2 and not antispoof_path.is_file() and config.MODEL3_LEGACY_PATH.is_file():
                 antispoof_path = config.MODEL3_LEGACY_PATH
             self.sessions = {
                 "face": self._session("Model 1", config.MODEL1_PATH, True),
@@ -179,6 +179,24 @@ class AIEngine:
             return {"user_id":best_user,"score":float(best_score)}
         return None
 
+    @staticmethod
+    def _minifasnet_probability(session, frame, box):
+        # The 2.7x MiniFASNet V2 checkpoint expects raw 80x80 BGR pixels.
+        height, width = frame.shape[:2]
+        x1, y1, x2, y2 = box
+        face_width, face_height = x2 - x1 + 1, y2 - y1 + 1
+        scale = min(2.7, (width - 1) / face_width, (height - 1) / face_height)
+        crop_width, crop_height = face_width * scale, face_height * scale
+        left = min(max(0, x1 + (face_width - crop_width) / 2), width - 1 - crop_width)
+        top = min(max(0, y1 + (face_height - crop_height) / 2), height - 1 - crop_height)
+        patch = frame[int(top):int(top + crop_height) + 1, int(left):int(left + crop_width) + 1]
+        blob = cv2.resize(patch, (80, 80)).transpose(2, 0, 1)[None].astype(np.float32)
+        logits = session.run(None, {session.get_inputs()[0].name: blob})[0].reshape(-1)
+        if logits.size != 3 or not np.isfinite(logits).all():
+            raise ValueError("Đầu ra MiniFASNet V2 không hợp lệ")
+        weights = np.exp(logits - logits.max())
+        return float(weights[1] / weights.sum())  # Class 1 is a live face.
+
     def inspect_face(self, frame, box):
         h,w=frame.shape[:2]; x1,y1,x2,y2=[int(v) for v in box]
         mx,my=max(1,(x2-x1)//10),max(1,(y2-y1)//10)
@@ -189,16 +207,19 @@ class AIEngine:
         sess = self.sessions.get("antispoof")
         if sess is not None:
             try:
-                # Model 3 expects 224x224 RGB with the normalization in model3_meta.json.
-                blob = self._blob(crop, (224, 224), [.485, .456, .406], [.229, .224, .225])
-                output_name = sess.get_outputs()[0].name
-                scores = sess.run([output_name], {sess.get_inputs()[0].name: blob})[0].reshape(-1)
-                if output_name == "prob_real" and scores.size == 1:
-                    probability = float(scores[0])
-                elif output_name == "probs" and scores.size == 2:
-                    probability = float(scores[1])
+                if config.USE_MINIFASNET_V2:
+                    probability = self._minifasnet_probability(sess, frame, (x1, y1, x2, y2))
                 else:
-                    raise ValueError("Đầu ra Model 3 không hợp lệ")
+                    # Model 3 expects 224x224 RGB with the normalization in model3_meta.json.
+                    blob = self._blob(crop, (224, 224), [.485, .456, .406], [.229, .224, .225])
+                    output_name = sess.get_outputs()[0].name
+                    scores = sess.run([output_name], {sess.get_inputs()[0].name: blob})[0].reshape(-1)
+                    if output_name == "prob_real" and scores.size == 1:
+                        probability = float(scores[0])
+                    elif output_name == "probs" and scores.size == 2:
+                        probability = float(scores[1])
+                    else:
+                        raise ValueError("Đầu ra Model 3 không hợp lệ")
                 if 0.0 <= probability <= 1.0:
                     spoof = probability
             except Exception:
